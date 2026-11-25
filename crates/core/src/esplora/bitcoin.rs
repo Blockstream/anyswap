@@ -1,25 +1,18 @@
 //! Esplora Bitcoin blockchain client for fetching on-chain data needed during
-//! swap execution, plus its [`ChainClient`] implementation.
+//! swap execution.
 //!
 //! [`BitcoinEsplora`] derefs to the underlying [`AsyncClient`] for direct access
-//! to all esplora API methods; [`BitcoinChainClient`] wraps it to satisfy the
-//! chain-neutral [`ChainClient`] trait.
+//! to all esplora API methods.
 
-use std::{collections::HashSet, str::FromStr, time::Duration};
+use std::{collections::HashSet, time::Duration};
 
-use async_trait::async_trait;
 use bitcoin::{Address, Transaction, Txid};
 use esplora_client::r#async::AsyncClient;
 
 use super::{
-    AddressUtxo, ChainClient, ChainClientError, DEFAULT_TIMEOUT, EsploraError, EsploraUtxo,
-    MAX_RETRIES, OutpointSpend, Outspend, SpendingTx, retrying,
+    DEFAULT_TIMEOUT, EsploraError, EsploraUtxo, MAX_RETRIES, Outspend, Tip, TxState, read, retrying,
 };
-use crate::{
-    fee,
-    transaction::{decode_tx_hex, encode_tx_hex},
-    types::Chain,
-};
+use crate::{fee, types::Chain};
 
 /// Confirmed transactions per page of the address history endpoint.
 pub(crate) const HISTORY_PAGE: usize = 25;
@@ -62,18 +55,16 @@ impl BitcoinEsplora {
         Ok(estimate.max(fee::min_fee_rate(Chain::Bitcoin)))
     }
 
-    pub async fn get_tx_confirmations(&self, txid: &Txid) -> Result<Option<u32>, EsploraError> {
+    /// Where the explorer has `txid`, or `None` if it does not know it.
+    pub async fn get_tx_state(&self, txid: &Txid) -> Result<Option<TxState>, EsploraError> {
         // `/tx/:txid/status` reports an unknown txid as unconfirmed; `/tx/:txid` 404s.
         let Some(tx) = self.0.get_tx_info(txid).await? else {
             return Ok(None);
         };
-        let status = tx.status;
-        let block_height = match status.block_height {
-            Some(h) if status.confirmed => h,
-            _ => return Ok(Some(0)),
-        };
-        let tip = self.0.get_height().await?;
-        Ok(Some(tip.saturating_sub(block_height) + 1))
+        Ok(Some(match tx.status.block_height {
+            Some(height) if tx.status.confirmed => TxState::Confirmed(height),
+            _ => TxState::Mempool,
+        }))
     }
 
     pub async fn get_tx(&self, txid: &Txid) -> Result<Option<Transaction>, EsploraError> {
@@ -97,6 +88,20 @@ impl BitcoinEsplora {
 
     pub async fn get_height(&self) -> Result<u32, EsploraError> {
         Ok(self.0.get_height().await?)
+    }
+
+    pub async fn get_tip(&self) -> Result<Tip, EsploraError> {
+        let tip = self
+            .0
+            .get_block_infos(None)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| EsploraError::InvalidResponse("no blocks".to_owned()))?;
+        Ok(Tip {
+            height: tip.height,
+            time: tip.timestamp,
+        })
     }
 
     pub async fn get_outspend(
@@ -166,118 +171,39 @@ impl BitcoinEsplora {
             }
         }
     }
-}
 
-impl From<EsploraError> for ChainClientError {
-    fn from(e: EsploraError) -> Self {
-        ChainClientError::Other(e.into())
-    }
-}
-
-/// [`ChainClient`] implementation for Bitcoin, over the esplora client.
-#[derive(Debug, Clone)]
-pub struct BitcoinChainClient(BitcoinEsplora);
-
-impl BitcoinChainClient {
-    pub fn new(url: &str) -> Result<Self, EsploraError> {
-        Ok(Self(BitcoinEsplora::new(url)?))
-    }
-}
-
-#[async_trait]
-impl ChainClient for BitcoinChainClient {
-    async fn get_fee_rate(&self, target: usize) -> Result<f64, ChainClientError> {
-        // The server prices and broadcasts at the relay minimum when the
-        // indexer has no estimate, as on regtest.
-        match self.0.get_fee_rate(target).await {
-            Err(EsploraError::NoFeeEstimate(_)) => Ok(fee::min_fee_rate(Chain::Bitcoin)),
-            rate => Ok(rate?),
+    /// Every confirmed transaction touching `address`, newest first, paged to
+    /// the end. Its mempool is never asked.
+    pub async fn confirmed_txs(&self, address: &Address) -> Result<Vec<Transaction>, EsploraError> {
+        let chain = format!("{}/address/{address}/txs/chain", self.0.url());
+        let mut txs = Vec::new();
+        let mut last_seen: Option<Txid> = None;
+        loop {
+            let url = match last_seen {
+                Some(txid) => format!("{chain}/{txid}"),
+                None => chain.clone(),
+            };
+            let page: Vec<esplora_client::Tx> = read(self.0.client(), &url)
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            last_seen = page.last().map(|tx| tx.txid);
+            txs.extend(page.iter().map(esplora_client::Tx::to_tx));
+            if page.len() < HISTORY_PAGE {
+                return Ok(txs);
+            }
         }
     }
-
-    async fn get_tx_confirmations(&self, txid: &str) -> Result<Option<u32>, ChainClientError> {
-        Ok(self.0.get_tx_confirmations(&parse_txid(txid)?).await?)
-    }
-
-    async fn get_tx(&self, txid: &str) -> Result<Option<String>, ChainClientError> {
-        Ok(self
-            .0
-            .get_tx(&parse_txid(txid)?)
-            .await?
-            .map(|tx| encode_tx_hex(&tx)))
-    }
-
-    async fn broadcast(&self, tx_hex: &str) -> Result<String, ChainClientError> {
-        let tx = decode_tx_hex(tx_hex)?;
-        Ok(self.0.broadcast(&tx).await?.to_string())
-    }
-
-    async fn get_height(&self) -> Result<u32, ChainClientError> {
-        Ok(self.0.get_height().await?)
-    }
-
-    async fn get_confirmation_height(&self, txid: &str) -> Result<Option<u32>, ChainClientError> {
-        Ok(self.0.get_confirmation_height(&parse_txid(txid)?).await?)
-    }
-
-    async fn address_utxos(&self, address: &str) -> Result<Vec<AddressUtxo>, ChainClientError> {
-        let utxos = self.0.address_utxos(&parse_address(address)?).await?;
-        Ok(utxos
-            .into_iter()
-            .map(|utxo| AddressUtxo {
-                txid: utxo.txid.to_string(),
-                vout: utxo.vout,
-                value: Some(utxo.value.to_sat()),
-            })
-            .collect())
-    }
-
-    async fn outpoint_spend(
-        &self,
-        txid: &str,
-        vout: u32,
-    ) -> Result<OutpointSpend, ChainClientError> {
-        let Some(outspend) = self.0.get_outspend(&parse_txid(txid)?, vout).await? else {
-            return Ok(OutpointSpend::Unspent);
-        };
-        let (spending_txid, vin) = (outspend.txid, outspend.vin);
-        let confirmations = self
-            .0
-            .get_tx_confirmations(&spending_txid)
-            .await?
-            .unwrap_or(0);
-        // The backend itself reported this txid as the spender, so a missing
-        // body is an inconsistent backend.
-        let Some(tx) = self.0.get_tx(&spending_txid).await? else {
-            return Err(ChainClientError::Other(anyhow::anyhow!(
-                "spending tx {spending_txid} reported by outspend but not found"
-            )));
-        };
-        let tx_hex = encode_tx_hex(&tx);
-        Ok(OutpointSpend::Spent(SpendingTx {
-            txid: spending_txid.to_string(),
-            vin,
-            confirmations,
-            tx_hex,
-        }))
-    }
-}
-
-fn parse_txid(txid: &str) -> Result<Txid, ChainClientError> {
-    Txid::from_str(txid)
-        .map_err(|e| ChainClientError::Other(anyhow::anyhow!("invalid txid {txid}: {e}")))
-}
-
-fn parse_address(address: &str) -> Result<Address, ChainClientError> {
-    Ok(Address::from_str(address)
-        .map_err(|e| ChainClientError::Other(anyhow::anyhow!("invalid address {address}: {e}")))?
-        .assume_checked())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use bitcoin::{absolute::LockTime, transaction::Version};
     use serde_json::json;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
     use super::*;
     use crate::esplora::tests::{answering, serving};
@@ -289,6 +215,53 @@ mod tests {
             input: vec![],
             output: vec![],
         }
+    }
+
+    fn listed(i: u32) -> serde_json::Value {
+        json!({
+            "txid": format!("{i:064x}"),
+            "version": 2,
+            "locktime": i,
+            "vin": [],
+            "vout": [],
+            "size": 10,
+            "weight": 40,
+            "status": { "confirmed": true, "block_height": 100 + i },
+            "fee": 0,
+        })
+    }
+
+    #[tokio::test]
+    async fn pages_the_confirmed_history_without_asking_the_mempool() {
+        let address = Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .assume_checked();
+        let chain = format!("/address/{address}/txs/chain");
+        let first: Vec<_> = (0..HISTORY_PAGE as u32).map(listed).collect();
+        let last = format!("{:064x}", HISTORY_PAGE - 1);
+        let server = MockServer::start().await;
+        for (route, page) in [
+            (chain.clone(), first),
+            (format!("{chain}/{last}"), vec![listed(HISTORY_PAGE as u32)]),
+        ] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let txs = BitcoinEsplora::new(&server.uri())
+            .unwrap()
+            .confirmed_txs(&address)
+            .await
+            .unwrap();
+
+        let locktimes: Vec<u32> = txs
+            .iter()
+            .map(|tx| tx.lock_time.to_consensus_u32())
+            .collect();
+        assert_eq!(locktimes, (0..=HISTORY_PAGE as u32).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -330,6 +303,46 @@ mod tests {
         let esplora = BitcoinEsplora::new(&server.uri()).unwrap();
 
         assert_eq!(esplora.get_height().await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn reads_the_tip_from_the_newest_block() {
+        let block = |height: u32, timestamp: u64| {
+            json!({
+                "id": "0000000000000000000149e3a4ba3d2e1f8e8d1a4c35aa7c1e94b5a1a4e7c6d2",
+                "height": height,
+                "version": 536870912,
+                "timestamp": timestamp,
+                "tx_count": 3021,
+                "size": 1594617,
+                "weight": 3993015,
+                "merkle_root": "a1e1d1a4a6c4f0e6a3b2d4c5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5",
+                "previousblockhash": "00000000000000000001b3a9d2c4e6f8a0b2c4d6e8f0a2b4c6d8e0f2a4b6c8d0",
+                "mediantime": timestamp - 3600,
+                "nonce": 2083236893,
+                "bits": 386089497,
+                "difficulty": 101_646_843_652_785.2,
+            })
+        };
+        let server = serving(
+            "/blocks",
+            json!([block(870_001, 1_793_893_814), block(870_000, 1_793_893_214)]),
+        )
+        .await;
+
+        let tip = BitcoinEsplora::new(&server.uri())
+            .unwrap()
+            .get_tip()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tip,
+            Tip {
+                height: 870_001,
+                time: 1_793_893_814,
+            }
+        );
     }
 
     #[tokio::test]

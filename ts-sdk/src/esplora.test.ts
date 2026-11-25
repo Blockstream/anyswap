@@ -51,7 +51,9 @@ describe("esplora retries", () => {
   it("takes any other answer at once", async () => {
     const fetchFn = answering(404);
 
-    expect(await new BitcoinEsplora(BASE_URL, fetchFn).getTx("a")).toBeNull();
+    await expect(
+      new BitcoinEsplora(BASE_URL, fetchFn).getHeight(),
+    ).rejects.toThrow("esplora get_height: 404");
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
 

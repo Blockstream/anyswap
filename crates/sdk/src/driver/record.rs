@@ -241,9 +241,13 @@ pub struct Sent {
 pub enum Status {
     /// Restored, before its first pass: where it stands is not known yet.
     Restoring,
+    /// `pending` while a transaction under the script waits in the mempool,
+    /// which holds off the cancel past `expires_at`.
     Funding {
         expires_at: Timestamp,
         cancel_sent: bool,
+        #[serde(default)]
+        pending: bool,
     },
     /// `max_fee_rate` is the chain's, in sat/vB. SwapOut: `fee_rate_spike` is
     /// the fee estimate while it holds the preimage: above `max_fee_rate`, or
@@ -339,7 +343,8 @@ pub struct Fund {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state")]
 pub enum FundState {
-    /// Under the CSV until `at`, or unconfirmed.
+    /// Under the CSV until `at`, which a pass always sets, since only
+    /// confirmed outputs are listed.
     Locked { at: Option<Height> },
     /// Spendable now and worth its refund: the next refund takes it.
     Refundable,

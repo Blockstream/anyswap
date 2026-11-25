@@ -109,16 +109,20 @@ async fn replaces_a_pending_refund_once_fees_rise() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn watches_a_locked_deposit_with_no_destination_until_it_is_refundable() {
+async fn watches_a_locked_stray_with_no_destination_until_it_is_refundable() {
     let world = World::bitcoin();
     let swap = world.swap_in(100_000).await;
     world.deposit(&swap).await;
-    world.server.time_out(swap.swap_id());
+    world.chain.mine(3);
+    world.server.pay_invoice(swap.swap_id());
+    swap.step().await.unwrap();
+    world.chain.pay(&swap.address().await.unwrap(), 50_000);
+    world.chain.mine(1);
     world.sweep().await;
     world
         .advance(world.config.refund_timeout + Duration::from_secs(1))
         .await;
-    world.chain.mine(1);
+    world.chain.mine(world.server.source_csv());
 
     world.sweep().await;
 
@@ -158,6 +162,7 @@ async fn shows_funding_timeout_when_the_invoice_outlives_the_server() {
         Status::Funding {
             expires_at: started + 1_200,
             cancel_sent: false,
+            pending: false,
         }
     );
 }
@@ -192,6 +197,7 @@ async fn brings_the_deadline_forward_for_an_invoice_shorter_than_the_funding_tim
         Status::Funding {
             expires_at: started + 600,
             cancel_sent: false,
+            pending: false,
         }
     );
 }

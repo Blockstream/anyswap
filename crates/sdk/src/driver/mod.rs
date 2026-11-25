@@ -42,7 +42,7 @@ use uuid::Uuid;
 
 pub use self::{
     accept::{Quote, RestoreReport, TargetAmount},
-    chain::{ChainClient, ChainError, HistoryTx},
+    chain::{ChainClient, ChainError, History, HistoryTx},
     clock::{Clock, SystemClock},
     config::{ChainConfig, Config},
     decide::{Action, Decision, Message, Path, Spend, decide, funds},

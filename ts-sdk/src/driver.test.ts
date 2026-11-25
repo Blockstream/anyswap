@@ -7,11 +7,16 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AnySwapClient, type SwapSignals } from "./api";
 import { SwapContext } from "./context";
 import { Driver, DriverError, MemoryStore } from "./driver";
-import { BitcoinEsplora, type EsploraTx } from "./esplora";
+import { BitcoinEsplora } from "./esplora";
 import { Chain, SwapNetwork } from "./types";
 import { generateMnemonic } from "./utils";
 import { Wallet } from "./wallet";
 import { initializeWasm } from "./wasm";
+
+type ListedTx = {
+  txid: string;
+  status: { confirmed: boolean; block_height?: number };
+};
 
 let wallet: Wallet;
 
@@ -106,12 +111,12 @@ describe("the wasm driver's interfaces", () => {
     vi.unstubAllGlobals();
   });
 
-  it("addressHistory pages through the chain and drops what the indexer no longer serves", async () => {
-    const confirmed = (n: number): EsploraTx => ({
+  it("addressHistory pages through the chain and names the mempool by txid", async () => {
+    const confirmed = (n: number): ListedTx => ({
       txid: `c${n}`,
       status: { confirmed: true, block_height: 100 + n },
     });
-    const page1: EsploraTx[] = [
+    const page1: ListedTx[] = [
       { txid: "m1", status: { confirmed: false } },
       { txid: "m2", status: { confirmed: false } },
       ...Array.from({ length: 25 }, (_, i) => confirmed(i + 1)),
@@ -121,8 +126,7 @@ describe("the wasm driver's interfaces", () => {
       const url = String(input);
       if (url.endsWith("/address/addr/txs")) return json(page1);
       if (url.endsWith("/address/addr/txs/chain/c25")) return json(page2);
-      const txid = /\/tx\/(\w+)\/hex$/.exec(url)?.[1];
-      if (txid === "m1") return new Response("", { status: 404 });
+      const txid = /\/tx\/(c\w+)\/hex$/.exec(url)?.[1];
       if (txid) return new Response(`hex-${txid}`);
       throw new Error(`unexpected ${url}`);
     });
@@ -132,10 +136,26 @@ describe("the wasm driver's interfaces", () => {
       fetchFn,
     ).addressHistory("addr");
 
-    expect(history).toHaveLength(27);
-    expect(history[0]).toEqual({ hex: "hex-m2", height: null });
-    expect(history[1]).toEqual({ hex: "hex-c1", height: 101 });
-    expect(history[26]).toEqual({ hex: "hex-c26", height: 126 });
+    expect(history.pending).toEqual(["m1", "m2"]);
+    expect(history.confirmed).toHaveLength(26);
+    expect(history.confirmed[0]).toEqual({ hex: "hex-c1", height: 101 });
+    expect(history.confirmed[25]).toEqual({ hex: "hex-c26", height: 126 });
+  });
+
+  it("addressHistory fails when the indexer lists a confirmed transaction it does not serve", async () => {
+    const fetchFn = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input);
+      if (url.endsWith("/address/addr/txs"))
+        return json([
+          { txid: "a", status: { confirmed: true, block_height: 101 } },
+        ]);
+      if (url.endsWith("/tx/a/hex")) return new Response("", { status: 404 });
+      throw new Error(`unexpected ${url}`);
+    });
+
+    await expect(
+      new BitcoinEsplora("http://esplora.test", fetchFn).addressHistory("addr"),
+    ).rejects.toThrow("confirmed transaction a listed but not served");
   });
 
   it("outspend fetches the spending transaction and reads an unspent or unserved one as none", async () => {
@@ -170,7 +190,7 @@ describe("the wasm driver's interfaces", () => {
   });
 
   it("addressHistory keeps only confirmed bodies, and outspend reuses them", async () => {
-    let listed: EsploraTx[] = [
+    let listed: ListedTx[] = [
       { txid: "a", status: { confirmed: true, block_height: 101 } },
     ];
     const fetchFn = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
@@ -203,11 +223,10 @@ describe("the wasm driver's interfaces", () => {
       .filter((url) => url.endsWith("/hex"));
     expect(bodies).toEqual([
       "http://esplora.test/tx/a/hex",
-      "http://esplora.test/tx/c/hex",
       "http://esplora.test/tx/b/hex",
-      "http://esplora.test/tx/c/hex",
     ]);
-    expect(history.map((tx) => tx.hex)).toEqual(["hex-c", "hex-b", "hex-a"]);
+    expect(history.confirmed.map((tx) => tx.hex)).toEqual(["hex-b", "hex-a"]);
+    expect(history.pending).toEqual(["c"]);
     expect(spend).toEqual({ hex: "hex-b", height: 102 });
   });
 });
@@ -216,7 +235,7 @@ describe("Driver", () => {
   const chain: ChainClient = {
     getHeight: async () => 0,
     getFeeRate: async () => 1,
-    addressHistory: async () => [],
+    addressHistory: async () => ({ confirmed: [], pending: [] }),
     outspend: async () => undefined,
     broadcast: async () => "",
   };

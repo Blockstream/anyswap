@@ -35,8 +35,9 @@ pub fn max_receive_for_send(send_amount: u64, service_ppm: u64, base_fee: u64) -
 /// broadcasts on `chain`, at `fee_rate` sat/vB, scaled by `safety` (policy
 /// multiplier, `1.0` = none).
 ///
-/// `fee_rate` is sat/vB to match what `ChainClient::get_fee_rate` returns; each
-/// chain converts it and owns its own saturation behaviour.
+/// `fee_rate` is sat/vB to match what `BitcoinEsplora::get_fee_rate` and
+/// `LiquidEsplora::get_fee_rate` return; each chain converts it and owns its
+/// own saturation behaviour.
 pub fn base_fee(chain: Chain, swap_type: SwapType, fee_rate: f64, safety: f64) -> u64 {
     match chain {
         Chain::Bitcoin => bitcoin::base_fee(swap_type, fee_rate, safety),

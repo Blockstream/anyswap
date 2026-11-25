@@ -18,10 +18,21 @@ export interface ServerClient {
   revealPreimage(swapId: string, body: unknown): Promise<void>;
 }
 
-/** One transaction of an address's history; `height` is absent in the mempool. */
+/** One transaction with its body; `height` is absent in the mempool. */
 export interface HistoryTx {
   hex: string;
   height?: number | null;
+}
+
+/**
+ * The transactions paying or spending an address. The mempool's come as
+ * txids only: anyone can add to it for free, so its bodies are never read.
+ */
+export interface History {
+  /** Every confirmed one, with its body. */
+  confirmed: HistoryTx[];
+  /** The txids of those in the mempool. */
+  pending: string[];
 }
 
 /**
@@ -40,8 +51,11 @@ export interface ChainClient {
    * the backend has none.
    */
   getFeeRate(target: number): Promise<number>;
-  /** Every transaction paying or spending `address`, mempool included. */
-  addressHistory(address: string): Promise<HistoryTx[]>;
+  /**
+   * Every transaction paying or spending `address`, the mempool's by txid as
+   * the listing names them, without a request each.
+   */
+  addressHistory(address: string): Promise<History>;
   /**
    * The transaction spending output `vout` of `txid`, mempool included, or
    * `undefined` while it is unspent: Esplora's `/tx/:txid/outspend/:vout`

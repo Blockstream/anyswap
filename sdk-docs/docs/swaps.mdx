@@ -137,7 +137,7 @@ invoice ended.
 | Status       | Flow    | The swap                                  | Fields                                                                                                     |
 | ------------ | ------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | `Restoring`  | both    | was restored and is not read yet          |                                                                                                            |
-| `Funding`    | both    | has nothing on chain yet                  | `expires_at`, the time to pay by; `cancel_sent` once the driver asked the server to cancel                 |
+| `Funding`    | both    | has nothing confirmed on chain yet        | `expires_at`, the time to pay by; `cancel_sent` once the driver asked the server to cancel; `pending`      |
 | `Confirming` | both    | is on chain, confirming                   | `txid`, `confs` of `needed`; SwapOut: `fee_rate_spike` while fees hold the preimage, beside `max_fee_rate` |
 | `Claiming`   | SwapOut | has released its preimage and is claiming | `opening`; `claim`, `confs` and `fee` once the claim is broadcast                                          |
 | `Completed`  | both    | is paid out                               | `opening`, `payout`; SwapOut: `fee`, what the claim paid                                                   |
@@ -146,7 +146,14 @@ invoice ended.
 On a SwapIn, `expires_at` is <Id rust="funding_timeout" ts="fundingTimeout" />
 after creation, or if sooner, <Id rust="min_confs" ts="minConfs" /> + 1 blocks
 before the claim invoice expires. On a SwapOut it is the hold invoice's expiry.
-Past it, the driver asks the server to cancel and keeps watching.
+Past it, the driver asks the server to cancel and keeps watching. On a SwapIn
+it asks once two passes in a row have seen nothing under the script.
+
+`pending` is set while a payment waits in the mempool: show that one was seen.
+It holds off the cancel past `expires_at`.
+
+A reorg several blocks deep can take a swap back to `Funding` until its opening
+confirms again.
 
 `fee` is the network fee of the user's own claim, read from the chain. It is
 <Id rust="None" ts="null" /> until a claim is broadcast, and on a SwapIn,
@@ -175,7 +182,7 @@ out of date.
 stateDiagram-v2
     [*] --> Funding: created
     Funding --> Funding: cancel sent
-    Funding --> Confirming: deposit seen
+    Funding --> Confirming: deposit confirmed
     Funding --> Canceled: server canceled
     Confirming --> Completed: invoice paid
     Confirming --> Canceled: server canceled, or CSV matured

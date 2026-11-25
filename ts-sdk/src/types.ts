@@ -69,7 +69,7 @@ export const NATIVE_ASSET = "native";
  *
  * - `UserCanceled`: the user aborted the swap.
  * - `Timeout`: a waiting state's deadline elapsed.
- * - `TxValidationFailed` (swap-in): two or more deposits paid the exact swap amount, so the service could not tell which to claim.
+ * - `TxValidationFailed` (swap-in): two or more confirmed deposits paid the exact swap amount, so the service could not tell which to claim.
  * - `PayInvoiceFailed` (swap-in): the claim invoice payment failed terminally.
  * - `TxBroadcastFailed` (swap-out): the destination opening tx was never broadcast.
  */

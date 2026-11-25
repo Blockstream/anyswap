@@ -13,7 +13,8 @@ refund stands:
 | A stray: a wrong amount, a second deposit, a late one | always                                            |
 | The deposit                                           | once the swap is [`Canceled`](swaps.mdx#statuses) |
 
-An output the server took by its own path is not listed.
+An output the server took by its own path is not listed. An output is listed
+once it confirms.
 
 On Liquid only outputs of the swap's asset are listed. One of another asset,
 such as USDt sent by mistake, stays the user's, but the SDK neither lists nor
@@ -22,7 +23,7 @@ keys from the same mnemonic and pays the fee in L-BTC.
 
 | Fund state   | Meaning                                                                                                                                                    |
 | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Locked`     | Under the CSV until block `at`, or unconfirmed with no `at`.                                                                                               |
+| `Locked`     | Under the CSV until block `at`.                                                                                                                            |
 | `Refundable` | Spendable now and worth its refund: the next refund takes it.                                                                                              |
 | `Dust`       | Not worth its refund at the last rate: the fee, plus 546 sat on Bitcoin for the smallest output any address takes. `Refundable` once fees fall far enough. |
 | `Refunding`  | In our refund `txid`, paying `fee`, unconfirmed.                                                                                                           |
@@ -109,8 +110,8 @@ fee estimate is not above its rate.
 In the background, [`run`](driving.mdx#in-the-background) keeps watching a
 SwapIn after it ends: while its funds are still moving, and for
 [<Id rust="refund_timeout" ts="refundTimeout" />](configuration.mdx#driver)
-after that. It does not see a deposit sent later. Find one with a pass by
-hand, [`step`](driving.mdx#by-hand):
+after that. It does not see a deposit sent later, or one still in the mempool
+by then. Find one with a pass by hand, [`step`](driving.mdx#by-hand):
 
 <Code>
 <Rust>

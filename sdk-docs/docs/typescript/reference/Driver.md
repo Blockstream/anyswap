@@ -854,10 +854,11 @@ a block confirms.
 ##### addressHistory()
 
 ```ts
-addressHistory(address: string): Promise<HistoryTx[]>;
+addressHistory(address: string): Promise<History>;
 ```
 
-Every transaction paying or spending `address`, mempool included.
+Every transaction paying or spending `address`, the mempool's by txid as
+the listing names them, without a request each.
 
 ###### Parameters
 
@@ -867,7 +868,7 @@ Every transaction paying or spending `address`, mempool included.
 
 ###### Returns
 
-`Promise`&lt;`HistoryTx`[]&gt;
+`Promise`&lt;`History`&gt;
 
 ##### broadcast()
 
@@ -1445,6 +1446,7 @@ type DriverStatus =
   | {
   cancel_sent: boolean;
   expires_at: Timestamp;
+  pending: boolean;
   status: "Funding";
 }
   | {
@@ -1481,9 +1483,12 @@ narrows. Deadlines are absolute, so two quiet passes produce an equal
 status. `expires_at` is the time to pay by: a swap-in's is `minConfs + 1`
 blocks before its invoice expires, a swap-out's no later than the expiry of
 its claim invoice. `Restoring` is no pass's answer: [Driver.restore](#restore)
-sets it and the first pass replaces it. `fee` is what a swap-out's claim pays, in sats
-as a decimal string, read from the transaction on chain; `null` on a
-swap-in's `Completed`, whose payout is the server's. `Confirming` carries
+sets it and the first pass replaces it. `Funding` carries `pending` while a
+transaction under the script waits in the mempool, which holds off the
+cancel past `expires_at`; `Confirming` starts at one confirmation. `fee` is
+what a swap-out's claim pays, in sats as a decimal string, read from the
+transaction on chain; `null` on a swap-in's `Completed`, whose payout is the
+server's. `Confirming` carries
 the chain's `maxFeeRate` as `max_fee_rate`, and a swap-out's carries
 `fee_rate_spike`, the fee estimate in sat/vB, while it holds the preimage:
 above that, or more than a claim of the funds can pay. It leaves it out
@@ -1518,7 +1523,8 @@ type FundState =
 ```
 
 Where the refund of one output of the user's stands, named by `state`.
-`Locked` is under the CSV until block `at`, or unconfirmed (`null`);
+`Locked` is under the CSV until block `at`, which a pass always sets, since
+only confirmed outputs are listed;
 `Refundable` is spendable and worth its refund, so the next refund takes it;
 `Dust` is spendable but not worth its fee plus the smallest refund output
 at the last rate, and `run` makes it `Refundable` once the rate falls far enough;

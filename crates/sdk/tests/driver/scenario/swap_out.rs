@@ -271,3 +271,20 @@ async fn claim_reorged_out_stays_claiming() {
         Status::Claiming { claim: Some(pending), confs: 0, .. } if pending == claim
     ));
 }
+
+#[tokio::test(start_paused = true)]
+async fn claims_an_opening_a_reorg_puts_back_after_the_server_cancels() {
+    let world = World::bitcoin();
+    let swap = world.swap_out(100_000).await;
+    world.pay(&swap);
+    world.server.open(swap.swap_id());
+    world.chain.mine(3);
+    swap.step().await.unwrap();
+    world.server.time_out(swap.swap_id());
+    world.chain.reorg(3);
+
+    let status = world.finish(&swap).await;
+
+    assert!(world.server.settled(swap.swap_id()));
+    assert!(matches!(status, Status::Completed { .. }));
+}

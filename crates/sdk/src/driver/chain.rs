@@ -10,7 +10,7 @@ use super::{
 #[error("chain: {0}")]
 pub struct ChainError(pub String);
 
-/// One transaction of an address's history, mempool included.
+/// One transaction with its body.
 #[derive(Clone, Debug)]
 pub struct HistoryTx {
     pub hex: String,
@@ -18,13 +18,23 @@ pub struct HistoryTx {
     pub height: Option<Height>,
 }
 
-/// Query and broadcast on one chain. The driver reads a script's whole history
-/// and interprets it itself, so an implementation fetches bytes by a fixed
-/// recipe and never decides anything. It also bounds each of its own requests:
-/// the driver waits on a call for as long as it takes, since a history read
-/// may need many requests. It may keep a body by txid only once the body is
-/// confirmed: a txid leaves out the witness, so an unconfirmed body can differ
-/// from the one a block confirms.
+/// The transactions paying or spending an address. The mempool's come as
+/// txids only: anyone can add to it for free, so its bodies are never read.
+#[derive(Clone, Debug, Default)]
+pub struct History {
+    /// Every confirmed one, with its body.
+    pub confirmed: Vec<HistoryTx>,
+    /// The txids of those in the mempool.
+    pub pending: Vec<String>,
+}
+
+/// Query and broadcast on one chain. The driver reads a script's whole
+/// confirmed history and interprets it itself, so an implementation fetches
+/// bytes by a fixed recipe and never decides anything. It also bounds each of
+/// its own requests: the driver waits on a call for as long as it takes,
+/// since a history read may need many requests. It may keep a body by txid
+/// only once the body is confirmed: a txid leaves out the witness, so an
+/// unconfirmed body can differ from the one a block confirms.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait ChainClient: MaybeSend + MaybeSync {
@@ -34,8 +44,9 @@ pub trait ChainClient: MaybeSend + MaybeSync {
     /// error when the backend has none.
     async fn fee_rate(&self, target: u32) -> Result<f64, ChainError>;
 
-    /// Every transaction paying or spending `address`.
-    async fn address_history(&self, address: &str) -> Result<Vec<HistoryTx>, ChainError>;
+    /// Every transaction paying or spending `address`, the mempool's by txid
+    /// as the listing names them, without a request each.
+    async fn address_history(&self, address: &str) -> Result<History, ChainError>;
 
     /// The transaction spending output `vout` of `txid`, mempool included, or
     /// `None` while it is unspent: Esplora's outspend with the spending
@@ -58,7 +69,7 @@ impl<C: ChainClient + ?Sized> ChainClient for std::sync::Arc<C> {
         (**self).fee_rate(target).await
     }
 
-    async fn address_history(&self, address: &str) -> Result<Vec<HistoryTx>, ChainError> {
+    async fn address_history(&self, address: &str) -> Result<History, ChainError> {
         (**self).address_history(address).await
     }
 
@@ -81,7 +92,7 @@ mod esplora {
     };
     use async_trait::async_trait;
 
-    use super::{ChainClient, ChainError, HistoryTx};
+    use super::{ChainClient, ChainError, History, HistoryTx};
     use crate::driver::record::Height;
 
     impl From<EsploraError> for ChainError {
@@ -105,19 +116,21 @@ mod esplora {
             Ok(BitcoinEsplora::get_fee_rate(self, target as usize).await?)
         }
 
-        async fn address_history(&self, address: &str) -> Result<Vec<HistoryTx>, ChainError> {
+        async fn address_history(&self, address: &str) -> Result<History, ChainError> {
             let address = bitcoin::Address::from_str(address)
                 .map_err(|e| invalid("address", e))?
                 .assume_checked();
-            Ok(self
-                .address_txs(&address)
-                .await?
-                .into_iter()
-                .map(|(tx, height)| HistoryTx {
-                    hex: encode_tx_hex(&tx),
-                    height,
-                })
-                .collect())
+            let mut history = History::default();
+            for (tx, height) in self.address_txs(&address).await? {
+                match height {
+                    Some(_) => history.confirmed.push(HistoryTx {
+                        hex: encode_tx_hex(&tx),
+                        height,
+                    }),
+                    None => history.pending.push(tx.compute_txid().to_string()),
+                }
+            }
+            Ok(history)
         }
 
         async fn outspend(&self, txid: &str, vout: u32) -> Result<Option<HistoryTx>, ChainError> {
@@ -151,18 +164,20 @@ mod esplora {
             Ok(LiquidEsplora::get_fee_rate(self, target as usize).await?)
         }
 
-        async fn address_history(&self, address: &str) -> Result<Vec<HistoryTx>, ChainError> {
+        async fn address_history(&self, address: &str) -> Result<History, ChainError> {
             let address =
                 elements::Address::from_str(address).map_err(|e| invalid("address", e))?;
-            Ok(self
-                .address_txs(&address)
-                .await?
-                .into_iter()
-                .map(|(tx, height)| HistoryTx {
-                    hex: hex::encode(elements::encode::serialize(&tx)),
-                    height,
-                })
-                .collect())
+            let (confirmed, pending) = self.address_txs(&address).await?;
+            Ok(History {
+                confirmed: confirmed
+                    .into_iter()
+                    .map(|(tx, height)| HistoryTx {
+                        hex: hex::encode(elements::encode::serialize(&tx)),
+                        height: Some(height),
+                    })
+                    .collect(),
+                pending: pending.iter().map(ToString::to_string).collect(),
+            })
         }
 
         async fn outspend(&self, txid: &str, vout: u32) -> Result<Option<HistoryTx>, ChainError> {

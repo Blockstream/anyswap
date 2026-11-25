@@ -41,10 +41,12 @@ pub(super) fn decide(
     }
 }
 
-/// No opening yet. Past the funding deadline the driver asks the server to
-/// cancel, and the swap ends once the server reports it canceled.
+/// No confirmed opening yet. Past the funding deadline the driver asks the
+/// server to cancel unless something under the script waits in the mempool,
+/// and the swap ends once the server reports it canceled and nothing waits
+/// there, since a reorg can put back an opening our preimage already bought.
 fn funding(record: &SwapRecord, observed: &Observed) -> Decision {
-    if let Some(cancel) = &record.server_cancel {
+    if let Some(cancel) = record.server_cancel.as_ref().filter(|_| !observed.pending) {
         return Decision {
             status: Status::Canceled {
                 opening: None,
@@ -54,11 +56,12 @@ fn funding(record: &SwapRecord, observed: &Observed) -> Decision {
         };
     }
     let expires_at = hold_invoice_deadline(record.started_at, record.source.invoice.as_deref());
-    let send_cancel = observed.now >= expires_at && !record.sent.cancel;
+    let send_cancel = observed.now >= expires_at && !observed.pending && !record.sent.cancel;
     Decision {
         status: Status::Funding {
             expires_at,
             cancel_sent: record.sent.cancel || send_cancel,
+            pending: observed.pending,
         },
         action: send_cancel.then_some(Action::Send(Message::Cancel)),
     }

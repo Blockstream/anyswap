@@ -8,8 +8,9 @@
  * chains need separate backends and floor their fee estimates at different relay
  * minimums.
  *
- * Optional: both implement {@link Esplora}, a structural interface, so anything
- * with those methods replaces them.
+ * Optional: both implement the driver's
+ * {@link Driver!ChainClient | ChainClient}, so any other implementation
+ * replaces them.
  *
  * A read answered 429, 500 or 503 is asked again up to 6 times, waiting from
  * 256 ms and doubling, and so is a broadcast answered 429, so a rate limit slows
@@ -19,23 +20,22 @@
  * @module Esplora
  */
 
+import type { ChainClient } from "./driver";
+
 /** Transaction confirmation status as returned by esplora. */
-export interface TxStatus {
+interface TxStatus {
   confirmed: boolean;
   block_height?: number;
 }
 
-/** Minimal transaction record returned by address- and scripthash-lookup endpoints. */
-export interface EsploraTx {
+/** A transaction as an address listing names it. */
+interface EsploraTx {
   txid: string;
   status: TxStatus;
 }
 
-/**
- * Whether a specific output has been spent, and - if so - the spending transaction
- * and its status.
- */
-export interface Outspend {
+/** Whether an output is spent, and by which transaction. */
+interface Outspend {
   spent: boolean;
   txid?: string;
   vin?: number;
@@ -43,8 +43,8 @@ export interface Outspend {
 }
 
 /**
- * One transaction of an address's history: its raw hex and confirming height,
- * `null` in the mempool. What the WASM driver's `ChainClient` reads.
+ * One transaction: its raw hex and confirming height, `null` in the mempool.
+ * What the WASM driver's `ChainClient` reads.
  */
 export interface HistoryTx {
   hex: string;
@@ -52,46 +52,14 @@ export interface HistoryTx {
 }
 
 /**
- * The chain reads a swap needs, as {@link BitcoinEsplora} and
- * {@link LiquidEsplora} provide them.
- *
- * Program against this rather than a concrete class, and implement it yourself
- * to drive the SDK from your own indexer.
+ * The transactions paying or spending an address. The mempool's come as
+ * txids only: anyone can add to it for free, so its bodies are never read.
  */
-export interface Esplora {
-  /** Raw transaction hex, or `null` if not found. */
-  getTx(txid: string): Promise<string | null>;
-  /** Miner fee paid by a transaction, in satoshis, or `null` if not found. */
-  getTxFee(txid: string): Promise<number | null>;
-  /** Broadcasts a raw transaction (hex). Returns the broadcast txid. */
-  broadcast(txHex: string): Promise<string>;
-  /** Current chain tip height. */
-  getHeight(): Promise<number>;
-  /** Block hash at a given height, hex-encoded. */
-  getBlockHash(height: number): Promise<string>;
-  /** Confirmation status of a transaction. */
-  getTxStatus(txid: string): Promise<TxStatus>;
-  /** Whether a specific output has been spent, and by which transaction. */
-  getOutspend(txid: string, vout: number): Promise<Outspend>;
-  /** Number of confirmations for a transaction, or `0` if unconfirmed. */
-  getTxConfirmations(txid: string): Promise<number>;
-  /** Fee rate in sat/vB for a confirmation target, in blocks. Fractional. */
-  getFeeRate(target: number): Promise<number>;
-  /** Transactions paying a scripthash, newest first. */
-  scripthashTxs(scriptHash: string, lastSeen?: string): Promise<EsploraTx[]>;
-  /** Transactions paying an address, newest first. */
-  addressTxs(address: string, lastSeen?: string): Promise<EsploraTx[]>;
-  /**
-   * Every transaction paying or spending an address, mempool included. Needed
-   * only to serve the driver as its `ChainClient`.
-   */
-  addressHistory?(address: string): Promise<HistoryTx[]>;
-  /**
-   * The transaction spending an output, mempool included, or `undefined`
-   * while it is unspent. Needed only to serve the driver as its
-   * `ChainClient`.
-   */
-  outspend?(txid: string, vout: number): Promise<HistoryTx | undefined>;
+export interface History {
+  /** Every confirmed one, with its body. */
+  confirmed: HistoryTx[];
+  /** The txids of those in the mempool. */
+  pending: string[];
 }
 
 /** How an Esplora client makes its requests. */
@@ -112,6 +80,8 @@ export interface EsploraOptions {
 
 const MAX_RETRIES = 6;
 const BASE_BACKOFF_MS = 256;
+/** How long a kept body may go unused before an `addressHistory` read drops it. */
+const KEEP_IDLE_MS = 3_600_000;
 const READ_RETRY_STATUSES: readonly number[] = [429, 500, 503];
 /** A rate limit turns a broadcast away unread; a 500 or 503 may be its answer. */
 const BROADCAST_RETRY_STATUSES: readonly number[] = [429];
@@ -136,15 +106,16 @@ function backoff(ms: number, signal?: AbortSignal): Promise<void> {
  * Everything the two chains share: one HTTP client over the Esplora routes. A
  * subclass supplies its chain's relay minimum.
  */
-abstract class EsploraBase implements Esplora {
+abstract class EsploraBase implements ChainClient {
   private readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
   /**
-   * Confirmed bodies the driver's reads already fetched, by txid. An
-   * unconfirmed body can change under its txid, which leaves out the witness,
-   * so it is fetched on every read.
+   * Confirmed bodies the driver's reads already fetched, by txid, each with
+   * when a read last used it, the longest unused first. An unconfirmed body
+   * can change under its txid, which leaves out the witness, so it is never
+   * kept.
    */
-  private readonly txs = new Map<string, string>();
+  private readonly txs = new Map<string, { hex: string; used: number }>();
 
   /** Relay minimum in sat/vB, the floor under every estimate. */
   protected readonly minFeeRate: number = 1;
@@ -191,23 +162,6 @@ abstract class EsploraBase implements Esplora {
     };
   }
 
-  /** Returns the raw transaction as hex, or `null` if not found. */
-  async getTx(txid: string): Promise<string | null> {
-    const res = await this.fetchFn(`${this.baseUrl}/tx/${txid}/hex`);
-    if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`esplora get_tx: ${res.status}`);
-    return (await res.text()).trim();
-  }
-
-  /** Miner fee paid by a transaction, in satoshis, or `null` if not found. */
-  async getTxFee(txid: string): Promise<number | null> {
-    const res = await this.fetchFn(`${this.baseUrl}/tx/${txid}`);
-    if (res.status === 404) return null;
-    if (!res.ok) throw new Error(`esplora get_tx_fee: ${res.status}`);
-    const tx = (await res.json()) as { fee: number };
-    return tx.fee;
-  }
-
   /** Broadcasts a raw transaction (hex). Returns the broadcast txid. */
   async broadcast(txHex: string): Promise<string> {
     const res = await this.fetchFn(`${this.baseUrl}/tx`, {
@@ -241,30 +195,6 @@ abstract class EsploraBase implements Esplora {
     return (await res.text()).trim();
   }
 
-  /** Confirmation status of a transaction. */
-  async getTxStatus(txid: string): Promise<TxStatus> {
-    const res = await this.fetchFn(`${this.baseUrl}/tx/${txid}/status`);
-    if (!res.ok) throw new Error(`esplora get_tx_status: ${res.status}`);
-    return (await res.json()) as TxStatus;
-  }
-
-  /** Whether a specific output has been spent, and by which transaction. */
-  async getOutspend(txid: string, vout: number): Promise<Outspend> {
-    const res = await this.fetchFn(
-      `${this.baseUrl}/tx/${txid}/outspend/${vout}`,
-    );
-    if (!res.ok) throw new Error(`esplora get_outspend: ${res.status}`);
-    return (await res.json()) as Outspend;
-  }
-
-  /** Number of confirmations for a transaction, or `0` if unconfirmed. */
-  async getTxConfirmations(txid: string): Promise<number> {
-    const status = await this.getTxStatus(txid);
-    if (!status.confirmed || status.block_height == null) return 0;
-    const tip = await this.getHeight();
-    return tip - status.block_height + 1;
-  }
-
   /**
    * Estimates the fee rate in sat/vB for a given confirmation target (in
    * blocks), fractional, floored at the chain's relay minimum. The indexer
@@ -296,39 +226,18 @@ abstract class EsploraBase implements Esplora {
     return Math.max(rate, this.minFeeRate);
   }
 
-  /** Transactions paying a scripthash, newest first. `lastSeen` pages past 25. */
-  async scripthashTxs(
-    scriptHash: string,
-    lastSeen?: string,
-  ): Promise<EsploraTx[]> {
-    const path = lastSeen
-      ? `/scripthash/${scriptHash}/txs/chain/${lastSeen}`
-      : `/scripthash/${scriptHash}/txs`;
-    const res = await this.fetchFn(`${this.baseUrl}${path}`);
-    if (!res.ok) throw new Error(`esplora scripthash_txs: ${res.status}`);
-    return (await res.json()) as EsploraTx[];
-  }
-
-  /** Transactions paying an address, newest first. `lastSeen` pages past 25. */
-  async addressTxs(address: string, lastSeen?: string): Promise<EsploraTx[]> {
-    const path = lastSeen
-      ? `/address/${address}/txs/chain/${lastSeen}`
-      : `/address/${address}/txs`;
-    const res = await this.fetchFn(`${this.baseUrl}${path}`);
-    if (!res.ok) throw new Error(`esplora address_txs: ${res.status}`);
-    return (await res.json()) as EsploraTx[];
-  }
-
   /**
-   * Every transaction paying or spending `address`, mempool included, with its
-   * raw hex and confirming height. Pages through the whole history, so a
-   * deposit can never hide behind unrelated transactions; a transaction the
-   * indexer has dropped since listing it is left out. Confirmed bodies are
-   * fetched one at a time and kept as each arrives, so a later read fetches
-   * only new ones, and one that fails partway leaves the next less to fetch.
-   * An unconfirmed body is fetched on every read.
+   * Every confirmed transaction paying or spending `address`, with its raw hex
+   * and confirming height, and the txids of those in the mempool, whose bodies
+   * are never fetched. Pages through the whole history, so a deposit can never
+   * hide behind unrelated transactions. A confirmed transaction the indexer
+   * lists but does not serve fails the read, so no pass decides on a history
+   * with it missing. Confirmed bodies are fetched one at a time and kept as
+   * each arrives, so a later read fetches only new ones, and one that fails
+   * partway leaves the next less to fetch. A read drops the bodies no read used
+   * for an hour.
    */
-  async addressHistory(address: string): Promise<HistoryTx[]> {
+  async addressHistory(address: string): Promise<History> {
     const txs: EsploraTx[] = [];
     let page = await this.addressTxs(address);
     for (;;) {
@@ -338,11 +247,25 @@ abstract class EsploraBase implements Esplora {
       if (confirmed.length < 25 || !last) break;
       page = await this.addressTxs(address, last.txid);
     }
-    const history: HistoryTx[] = [];
+    const history: History = { confirmed: [], pending: [] };
     for (const tx of txs) {
       const height = tx.status.block_height ?? null;
-      const hex = await this.knownTx(tx.txid, height !== null);
-      if (hex !== null) history.push({ hex, height });
+      if (height === null) {
+        history.pending.push(tx.txid);
+        continue;
+      }
+      const hex = await this.knownTx(tx.txid, true);
+      if (hex === null) {
+        throw new Error(
+          `esplora address_history: confirmed transaction ${tx.txid} listed but not served`,
+        );
+      }
+      history.confirmed.push({ hex, height });
+    }
+    const now = Date.now();
+    for (const [txid, { used }] of this.txs) {
+      if (now - used < KEEP_IDLE_MS) break;
+      this.txs.delete(txid);
     }
     return history;
   }
@@ -363,15 +286,49 @@ abstract class EsploraBase implements Esplora {
     return { hex, height };
   }
 
+  /** Transactions paying an address, newest first. `lastSeen` pages past 25. */
+  private async addressTxs(
+    address: string,
+    lastSeen?: string,
+  ): Promise<EsploraTx[]> {
+    const path = lastSeen
+      ? `/address/${address}/txs/chain/${lastSeen}`
+      : `/address/${address}/txs`;
+    const res = await this.fetchFn(`${this.baseUrl}${path}`);
+    if (!res.ok) throw new Error(`esplora address_txs: ${res.status}`);
+    return (await res.json()) as EsploraTx[];
+  }
+
+  /** Whether an output is spent, and by which transaction. */
+  private async getOutspend(txid: string, vout: number): Promise<Outspend> {
+    const res = await this.fetchFn(
+      `${this.baseUrl}/tx/${txid}/outspend/${vout}`,
+    );
+    if (!res.ok) throw new Error(`esplora get_outspend: ${res.status}`);
+    return (await res.json()) as Outspend;
+  }
+
+  /** The raw transaction as hex, or `null` if not found. */
+  private async getTx(txid: string): Promise<string | null> {
+    const res = await this.fetchFn(`${this.baseUrl}/tx/${txid}/hex`);
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`esplora get_tx: ${res.status}`);
+    return (await res.text()).trim();
+  }
+
   /** {@link getTx} through the driver's cache, which keeps confirmed bodies. */
   private async knownTx(
     txid: string,
     confirmed: boolean,
   ): Promise<string | null> {
-    const known = confirmed ? this.txs.get(txid) : undefined;
-    if (known !== undefined) return known;
-    const hex = await this.getTx(txid);
-    if (confirmed && hex !== null) this.txs.set(txid, hex);
+    const hex = confirmed
+      ? (this.txs.get(txid)?.hex ?? (await this.getTx(txid)))
+      : await this.getTx(txid);
+    if (confirmed && hex !== null) {
+      // Moved to the end, so the map runs from the longest unused.
+      this.txs.delete(txid);
+      this.txs.set(txid, { hex, used: Date.now() });
+    }
     return hex;
   }
 }

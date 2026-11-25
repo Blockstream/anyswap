@@ -36,19 +36,25 @@ pub(super) fn decide(
     }
 }
 
-/// No deposit yet. Past the funding deadline the driver asks the server to
-/// cancel, and the swap ends once the server's key arrives with its answer.
+/// No confirmed deposit yet. Past the funding deadline the driver asks the
+/// server to cancel unless something under the script waits in the mempool,
+/// and the swap ends once the server's key arrives with its answer. A cancel
+/// cannot be taken back, so the pass before must have seen nothing under the
+/// script too: one read that misses a deposit is not enough.
 fn funding(record: &SwapRecord, observed: &Observed, chain_config: &ChainConfig) -> Decision {
     let expires_at = deposit_deadline(
         record.started_at,
         record.dest.invoice.as_deref(),
         chain_config,
     );
-    let send_cancel = observed.now >= expires_at && !record.sent.cancel;
+    let quiet = matches!(record.status, Status::Funding { pending: false, .. });
+    let send_cancel =
+        observed.now >= expires_at && !observed.pending && quiet && !record.sent.cancel;
     Decision {
         status: Status::Funding {
             expires_at,
             cancel_sent: record.sent.cancel || send_cancel,
+            pending: observed.pending,
         },
         action: send_cancel.then_some(Action::Send(Message::Cancel)),
     }

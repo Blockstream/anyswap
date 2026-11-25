@@ -11,6 +11,7 @@ const sidebars: SidebarsConfig = {
     "liquid",
     "errors",
     "configuration",
+    "bring-your-own",
     "platforms",
     "boltz",
     {

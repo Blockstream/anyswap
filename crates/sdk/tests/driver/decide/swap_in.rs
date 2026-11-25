@@ -12,6 +12,7 @@ fn funding(expires_at: u64, cancel_sent: bool) -> Status {
     Status::Funding {
         expires_at,
         cancel_sent,
+        pending: false,
     }
 }
 
@@ -218,15 +219,24 @@ fn csv_one_block_short_is_confirming() {
     assert_eq!(decision.status, confirming(SWAP_IN_CSV - 1));
 }
 
-/// When the deposit is in the mempool, the swap is confirming with no confirmations.
+/// When a payment waits in the mempool past the deadline, the swap shows it pending and sends no
+/// cancel.
 #[test]
-fn mempool_opening_is_confirming_with_no_confs() {
-    let record = swap_in();
-    let outputs = vec![opening(&record, None)];
+fn pending_payment_holds_the_cancel_past_the_deadline() {
+    let mut observed = observed(vec![]);
+    observed.now = DEADLINE + 1;
+    observed.pending = true;
 
-    let decision = run(&record, &observed(outputs));
+    let decision = run(&swap_in(), &observed);
 
-    assert_eq!(decision.status, confirming(0));
+    assert_eq!(
+        decision.status,
+        Status::Funding {
+            expires_at: DEADLINE,
+            cancel_sent: false,
+            pending: true,
+        }
+    );
     assert!(decision.action.is_none());
 }
 
@@ -277,13 +287,15 @@ fn funding_before_deadline_waits() {
     assert!(decision.action.is_none());
 }
 
-/// When the clock reaches the deadline exactly, the cancel is sent.
+/// When the clock reaches the deadline exactly after a pass that saw nothing, the cancel is sent.
 #[test]
 fn funding_at_deadline_sends_cancel() {
+    let mut record = swap_in();
+    record.status = funding(DEADLINE, false);
     let mut observed = observed(vec![]);
     observed.now = DEADLINE;
 
-    let decision = run(&swap_in(), &observed);
+    let decision = run(&record, &observed);
 
     assert_eq!(decision.status, funding(DEADLINE, true));
     assert_eq!(decision.action, Some(Action::Send(Message::Cancel)));
@@ -369,6 +381,7 @@ fn deadline_is_capped_at_funding_timeout() {
 #[test]
 fn invoice_shorter_than_confirm_room_cancels_at_once() {
     let mut record = swap_in();
+    record.status = funding(STARTED_AT + 1_000 - 2_400, false);
     record.dest.invoice = Some(invoice(STARTED_AT, 1_000));
     let mut observed = observed(vec![]);
     observed.now = STARTED_AT;
@@ -383,6 +396,7 @@ fn invoice_shorter_than_confirm_room_cancels_at_once() {
 #[test]
 fn deadline_saturates_at_zero() {
     let mut record = swap_in();
+    record.status = funding(0, false);
     record.started_at = 100;
     record.dest.invoice = Some(invoice(100, 1_000));
 

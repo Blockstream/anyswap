@@ -41,8 +41,12 @@ pub struct Observed {
     /// The chain's estimate at `fee_conf_target`, in sat/vB, at most
     /// `fee_rate_cache_ttl` old.
     pub fee_rate: f64,
-    /// Every output ever under the script that is this swap's, oldest first.
+    /// Every output of a confirmed transaction under the script that is this
+    /// swap's, oldest first.
     pub outputs: Vec<Output>,
+    /// Whether a transaction under the script waits in the mempool. Known by
+    /// txid only, it decides nothing but holding off a cancel.
+    pub pending: bool,
     /// One poll of the server, `None` when it did not answer.
     pub server: Option<Server>,
 }
@@ -152,7 +156,14 @@ pub(crate) async fn observe(
         .fee_rate(config.fee_conf_target, config.fee_rate_cache_ttl, now)
         .await?;
     let history = chain.client.address_history(&script.address()).await?;
-    let txs = history
+    // A mempool body a client hands over among the confirmed ones counts as
+    // pending, so nothing unconfirmed under the script decides.
+    let (confirmed, unconfirmed): (Vec<_>, Vec<_>) = history
+        .confirmed
+        .into_iter()
+        .partition(|entry| entry.height.is_some());
+    let pending = !history.pending.is_empty() || !unconfirmed.is_empty();
+    let txs = confirmed
         .into_iter()
         .map(|entry| Tx::decode(terms.chain, &entry.hex).map(|tx| (entry, tx)))
         .collect::<Result<Vec<_>, _>>()?;
@@ -182,11 +193,11 @@ pub(crate) async fn observe(
             }
         }
     }
-    // An address history holds only so many mempool transactions, so a spend
-    // it misses is asked of the output itself. Only outputs a decision reads
-    // are asked, at most `FUNDS_PER_PASS` strays with those in our refund
-    // first, and only the opening's answer is needed to go on, so dust paid
-    // to the address cannot stall a pass.
+    // The history carries no mempool body, so a spend waiting there is asked
+    // of the output itself. Only outputs a decision reads are asked, at most
+    // `FUNDS_PER_PASS` strays with those in our refund first, and only the
+    // opening's answer is needed to go on, so dust paid to the address cannot
+    // stall a pass.
     let amount = match terms.side {
         Side::Source => record.send_amount,
         Side::Dest => record.receive_amount,
@@ -231,13 +242,14 @@ pub(crate) async fn observe(
         tip,
         fee_rate,
         outputs,
+        pending,
         server,
     };
     Ok((observed, server_error))
 }
 
-/// The oldest output paying exactly `amount`: earliest block first, the
-/// mempool last, ties by txid and vout.
+/// The oldest output paying exactly `amount`: earliest block first, ties by
+/// txid and vout.
 fn opening(outputs: &[Output], amount: u64) -> Option<&Output> {
     outputs
         .iter()

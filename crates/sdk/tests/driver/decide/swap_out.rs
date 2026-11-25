@@ -1,19 +1,20 @@
 use anyswap_sdk::{
-    driver::{Action, CancelReason, ChainConfig, Message, Path, ServerCancel, Spend, Status},
+    driver::{Action, CancelReason, Message, Path, ServerCancel, Spend, Status},
     swap_script::SpendPath,
     utxo::SwapUtxo,
 };
 
 use crate::common::{
     DEADLINE, FEE_RATE, PREIMAGE, RECEIVE_AMOUNT, SEND_AMOUNT, SPEND_FEE, STARTED_AT, SWAP_OUT_CSV,
-    confs, invoice, observed, opening, opening_txid, output, run, run_with, server_key, spend_txid,
-    spent, swap_out, txid,
+    confs, invoice, observed, opening, opening_txid, output, run, server_key, spend_txid, spent,
+    swap_out, txid,
 };
 
 fn funding(expires_at: u64, cancel_sent: bool) -> Status {
     Status::Funding {
         expires_at,
         cancel_sent,
+        pending: false,
     }
 }
 
@@ -433,17 +434,26 @@ fn key_outbids_server_refund_by_keypath_when_preimage_never_left() {
     );
 }
 
-/// When the preimage was sent but the opening is back in the mempool and we hold no key, the swap
-/// stays claiming and builds nothing.
+/// When the server reports a cancel while a transaction under the script waits in the mempool, as
+/// an opening a reorg put back does, the swap stays funding and builds nothing.
 #[test]
-fn shallow_opening_without_key_waits_to_claim() {
+fn server_cancel_waits_out_a_pending_transaction() {
     let mut record = swap_out();
     record.sent.preimage = true;
-    let outputs = vec![opening(&record, None)];
+    record.server_cancel = Some(ServerCancel::default());
+    let mut observed = observed(vec![]);
+    observed.pending = true;
 
-    let decision = run(&record, &observed(outputs));
+    let decision = run(&record, &observed);
 
-    assert_eq!(decision.status, claiming(None, 0, None));
+    assert_eq!(
+        decision.status,
+        Status::Funding {
+            expires_at: DEADLINE,
+            cancel_sent: false,
+            pending: true,
+        }
+    );
     assert!(decision.action.is_none());
 }
 
@@ -555,20 +565,24 @@ fn closed_claim_window_wins_over_fee_rate_spike() {
     ));
 }
 
-/// When the opening is in the mempool, the claim window stays open however short the CSV, since it
-/// has not started.
+/// When a transaction under the script waits in the mempool past the deadline, no cancel is sent.
 #[test]
-fn mempool_opening_never_closes_claim_window() {
-    let record = swap_out();
-    let chain_config = ChainConfig {
-        claim_margin: SWAP_OUT_CSV + 1,
-        ..ChainConfig::bitcoin()
-    };
-    let outputs = vec![opening(&record, None)];
+fn pending_transaction_holds_the_cancel_past_the_deadline() {
+    let mut observed = observed(vec![]);
+    observed.now = DEADLINE + 1;
+    observed.pending = true;
 
-    let decision = run_with(&record, &observed(outputs), &chain_config);
+    let decision = run(&swap_out(), &observed);
 
-    assert_eq!(decision.status, confirming(0, None));
+    assert_eq!(
+        decision.status,
+        Status::Funding {
+            expires_at: DEADLINE,
+            cancel_sent: false,
+            pending: true,
+        }
+    );
+    assert!(decision.action.is_none());
 }
 
 /// When the opening is already spent in the mempool and the preimage was never sent, the preimage

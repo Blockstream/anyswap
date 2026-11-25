@@ -166,7 +166,8 @@ pub enum ErrorType {
     Timeout,
     /// User explicitly cancelled.
     UserCanceled,
-    /// A watched deposit failed validation, e.g. two or more paid the exact swap amount.
+    /// A watched deposit failed validation, e.g. two or more confirmed ones paid the exact swap
+    /// amount.
     TxValidationFailed,
     /// The `OpeningTxBroadcast` phase failed before the tx propagated, e.g. the wallet could not
     /// fund it.

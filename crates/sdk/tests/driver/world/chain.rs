@@ -7,7 +7,7 @@ use anyswap_sdk::{
         hashes::{Hash as _, sha256},
         relative, transaction,
     },
-    driver::{ChainClient, ChainError, Height, HistoryTx},
+    driver::{ChainClient, ChainError, Height, History, HistoryTx},
     transaction::bitcoin::{decode_tx_hex, encode_tx_hex},
 };
 use async_trait::async_trait;
@@ -182,25 +182,28 @@ impl ChainClient for FakeChain {
         }
     }
 
-    async fn address_history(&self, address: &str) -> Result<Vec<HistoryTx>, ChainError> {
+    async fn address_history(&self, address: &str) -> Result<History, ChainError> {
         let state = self.reachable()?;
         let spk = script_pubkey(address);
-        let history = state
-            .txs()
-            .filter(|(tx, _)| {
-                let pays = tx.output.iter().any(|o| o.script_pubkey == spk);
-                let spends = tx.input.iter().any(|i| {
-                    state
-                        .output(&i.previous_output)
-                        .is_some_and(|(o, _)| o.script_pubkey == spk)
-                });
-                pays || spends
-            })
-            .map(|(tx, height)| HistoryTx {
-                hex: encode_tx_hex(tx),
-                height,
-            })
-            .collect();
+        let mut history = History::default();
+        let touching = state.txs().filter(|(tx, _)| {
+            let pays = tx.output.iter().any(|o| o.script_pubkey == spk);
+            let spends = tx.input.iter().any(|i| {
+                state
+                    .output(&i.previous_output)
+                    .is_some_and(|(o, _)| o.script_pubkey == spk)
+            });
+            pays || spends
+        });
+        for (tx, height) in touching {
+            match height {
+                Some(_) => history.confirmed.push(HistoryTx {
+                    hex: encode_tx_hex(tx),
+                    height,
+                }),
+                None => history.pending.push(tx.compute_txid().to_string()),
+            }
+        }
         Ok(history)
     }
 

@@ -99,6 +99,7 @@ pub fn observed(outputs: Vec<Output>) -> Observed {
         tip: TIP,
         fee_rate: FEE_RATE,
         outputs,
+        pending: false,
         server: None,
     }
 }

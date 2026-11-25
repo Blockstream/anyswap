@@ -9,7 +9,7 @@ use anyswap_sdk::{
     },
     client::ClientError,
     driver::{
-        ChainClient, ChainError, Destinations, Height, HistoryTx, ServerClient, Signals,
+        ChainClient, ChainError, Destinations, Height, History, HistoryTx, ServerClient, Signals,
         StoreError, SwapRecord, SwapStore,
     },
     types::Chain,
@@ -225,6 +225,22 @@ struct JsHistoryTx {
     height: Option<Height>,
 }
 
+impl From<JsHistoryTx> for HistoryTx {
+    fn from(tx: JsHistoryTx) -> Self {
+        Self {
+            hex: tx.hex,
+            height: tx.height,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct JsHistory {
+    confirmed: Vec<JsHistoryTx>,
+    #[serde(default)]
+    pending: Vec<String>,
+}
+
 #[async_trait(?Send)]
 impl ChainClient for JsChainClient {
     async fn height(&self) -> Result<Height, ChainError> {
@@ -244,18 +260,15 @@ impl ChainClient for JsChainClient {
             .ok_or_else(|| ChainError("fee rate is not a number".into()))
     }
 
-    async fn address_history(&self, address: &str) -> Result<Vec<HistoryTx>, ChainError> {
+    async fn address_history(&self, address: &str) -> Result<History, ChainError> {
         let value = call(self.js_address_history(address))
             .await
             .map_err(chain_error)?;
-        let history: Vec<JsHistoryTx> = from_js(value).map_err(chain_error)?;
-        Ok(history
-            .into_iter()
-            .map(|tx| HistoryTx {
-                hex: tx.hex,
-                height: tx.height,
-            })
-            .collect())
+        let history: JsHistory = from_js(value).map_err(chain_error)?;
+        Ok(History {
+            confirmed: history.confirmed.into_iter().map(Into::into).collect(),
+            pending: history.pending,
+        })
     }
 
     async fn outspend(&self, txid: &str, vout: u32) -> Result<Option<HistoryTx>, ChainError> {
@@ -263,10 +276,7 @@ impl ChainClient for JsChainClient {
             .await
             .map_err(chain_error)?;
         let spend: Option<JsHistoryTx> = from_js(value).map_err(chain_error)?;
-        Ok(spend.map(|tx| HistoryTx {
-            hex: tx.hex,
-            height: tx.height,
-        }))
+        Ok(spend.map(Into::into))
     }
 
     async fn broadcast(&self, tx_hex: &str) -> Result<String, ChainError> {

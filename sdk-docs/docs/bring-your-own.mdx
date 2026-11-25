@@ -1,0 +1,65 @@
+---
+title: Bring your own components
+---
+
+# Bring your own components
+
+The driver reaches the chain, the server and your app through interfaces. The
+SDK bundles all but `Destinations`, and any of them can be your own.
+
+| Interface      | Bundled                                     | Your own to                                          | Rules                                   |
+| -------------- | ------------------------------------------- | ---------------------------------------------------- | --------------------------------------- |
+| `SwapStore`    | `MemoryStore`, for tests                    | keep records in your database                        | [The store](recovery.mdx#the-store)     |
+| `ChainClient`  | `BitcoinEsplora`, `LiquidEsplora`           | read another backend, such as Electrum               | [Chain client](#chain-client)           |
+| `ServerClient` | <Id rust="HttpClient" ts="AnySwapClient" /> | log calls, or reach the server another way           | [Server client](#server-client)         |
+| `Signals`      | `client.signals()`, the server's WebSocket  | get updates where the bundled WebSocket does not run | [Signals](#signals)                     |
+| `Destinations` | none; addresses are given per swap          | mint addresses on demand                             | [Refunds](refunds.mdx#where-refunds-go) |
+
+:::note[Rust]
+
+A `Clock` replaces the system clock, for [tests](configuration.mdx#driver). On
+wasm32 no `Signals` are bundled, since the `ws` feature is native only, so
+without your own the driver only polls.
+
+:::
+
+## Chain client
+
+Another backend, such as Electrum, implements `ChainClient`:
+
+| Method                                            | Returns                                                                                                            |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| <Id rust="height" ts="getHeight" />               | the tip height                                                                                                     |
+| <Id rust="fee_rate" ts="getFeeRate" />            | the fee estimate for `target` blocks, in sat/vB, or an error when there is none                                    |
+| <Id rust="address_history" ts="addressHistory" /> | every confirmed transaction paying or spending the address, with its height, and the txids of those in the mempool |
+| `outspend`                                        | the transaction spending an output, mempool included, or none                                                      |
+| `broadcast`                                       | the txid                                                                                                           |
+
+The history takes the mempool's txids from the listing and never fetches their
+bodies: anyone can add to the mempool for free. `outspend` must read the output
+itself, not the address history: the history carries no pending claim or
+refund. Each method bounds its own requests, since the driver waits as long as
+a call takes.
+
+## Server client
+
+Wrap the bundled client and forward each call, passing its answer back
+unchanged, errors included. The server takes a swap's calls only when the
+wallet's identity key signs them, and the bundled client does that.
+
+:::note[TypeScript]
+
+`AnySwapClient` takes a `fetchFn`, which covers a proxy or another transport
+with no server client of your own.
+
+:::
+
+## Signals
+
+Signals tell the driver that a swap may have moved, so it looks again before
+the [poll interval](configuration.mdx#driver) is up. They change only timing:
+a lost, repeated or wrong id never changes an outcome, and a flood brings at
+most one pass per 5 s.
+
+`next` returns a `swap_id`, or <Id rust="None" ts="undefined" /> while the
+channel is down, and the driver then asks again after the poll interval.

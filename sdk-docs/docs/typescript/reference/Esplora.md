@@ -7,8 +7,9 @@ One client per chain: [BitcoinEsplora](#bitcoinesplora) and [LiquidEsplora](#liq
 chains need separate backends and floor their fee estimates at different relay
 minimums.
 
-Optional: both implement [Esplora](#esplora), a structural interface, so anything
-with those methods replaces them.
+Optional: both implement the driver's
+[ChainClient](Driver.md#chainclient), so any other implementation
+replaces them.
 
 A read answered 429, 500 or 503 is asked again up to 6 times, waiting from
 256 ms and doubling, and so is a broadcast answered 429, so a rate limit slows
@@ -58,16 +59,18 @@ EsploraBase.constructor
 ##### addressHistory()
 
 ```ts
-addressHistory(address: string): Promise<HistoryTx[]>;
+addressHistory(address: string): Promise<History>;
 ```
 
-Every transaction paying or spending `address`, mempool included, with its
-raw hex and confirming height. Pages through the whole history, so a
-deposit can never hide behind unrelated transactions; a transaction the
-indexer has dropped since listing it is left out. Confirmed bodies are
-fetched one at a time and kept as each arrives, so a later read fetches
-only new ones, and one that fails partway leaves the next less to fetch.
-An unconfirmed body is fetched on every read.
+Every confirmed transaction paying or spending `address`, with its raw hex
+and confirming height, and the txids of those in the mempool, whose bodies
+are never fetched. Pages through the whole history, so a deposit can never
+hide behind unrelated transactions. A confirmed transaction the indexer
+lists but does not serve fails the read, so no pass decides on a history
+with it missing. Confirmed bodies are fetched one at a time and kept as
+each arrives, so a later read fetches only new ones, and one that fails
+partway leaves the next less to fetch. A read drops the bodies no read used
+for an hour.
 
 ###### Parameters
 
@@ -77,37 +80,12 @@ An unconfirmed body is fetched on every read.
 
 ###### Returns
 
-`Promise`&lt;[`HistoryTx`](#historytx)[]&gt;
+`Promise`&lt;[`History`](#history)&gt;
 
 ###### Inherited from
 
 ```ts
 EsploraBase.addressHistory
-```
-
-##### addressTxs()
-
-```ts
-addressTxs(address: string, lastSeen?: string): Promise<EsploraTx[]>;
-```
-
-Transactions paying an address, newest first. `lastSeen` pages past 25.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `address` | `string` |
-| `lastSeen?` | `string` |
-
-###### Returns
-
-`Promise`&lt;[`EsploraTx`](#esploratx)[]&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.addressTxs
 ```
 
 ##### broadcast()
@@ -209,127 +187,6 @@ Current chain tip height.
 EsploraBase.getHeight
 ```
 
-##### getOutspend()
-
-```ts
-getOutspend(txid: string, vout: number): Promise<Outspend>;
-```
-
-Whether a specific output has been spent, and by which transaction.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-| `vout` | `number` |
-
-###### Returns
-
-`Promise`&lt;[`Outspend`](#outspend-3)&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.getOutspend
-```
-
-##### getTx()
-
-```ts
-getTx(txid: string): Promise<string | null>;
-```
-
-Returns the raw transaction as hex, or `null` if not found.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;`string` \| `null`&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.getTx
-```
-
-##### getTxConfirmations()
-
-```ts
-getTxConfirmations(txid: string): Promise<number>;
-```
-
-Number of confirmations for a transaction, or `0` if unconfirmed.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;`number`&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.getTxConfirmations
-```
-
-##### getTxFee()
-
-```ts
-getTxFee(txid: string): Promise<number | null>;
-```
-
-Miner fee paid by a transaction, in satoshis, or `null` if not found.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;`number` \| `null`&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.getTxFee
-```
-
-##### getTxStatus()
-
-```ts
-getTxStatus(txid: string): Promise<TxStatus>;
-```
-
-Confirmation status of a transaction.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;[`TxStatus`](#txstatus)&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.getTxStatus
-```
-
 ##### outspend()
 
 ```ts
@@ -357,31 +214,6 @@ caps at 50. A spend the indexer no longer serves counts as none.
 
 ```ts
 EsploraBase.outspend
-```
-
-##### scripthashTxs()
-
-```ts
-scripthashTxs(scriptHash: string, lastSeen?: string): Promise<EsploraTx[]>;
-```
-
-Transactions paying a scripthash, newest first. `lastSeen` pages past 25.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `scriptHash` | `string` |
-| `lastSeen?` | `string` |
-
-###### Returns
-
-`Promise`&lt;[`EsploraTx`](#esploratx)[]&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.scripthashTxs
 ```
 
 ***
@@ -428,16 +260,18 @@ EsploraBase.constructor
 ##### addressHistory()
 
 ```ts
-addressHistory(address: string): Promise<HistoryTx[]>;
+addressHistory(address: string): Promise<History>;
 ```
 
-Every transaction paying or spending `address`, mempool included, with its
-raw hex and confirming height. Pages through the whole history, so a
-deposit can never hide behind unrelated transactions; a transaction the
-indexer has dropped since listing it is left out. Confirmed bodies are
-fetched one at a time and kept as each arrives, so a later read fetches
-only new ones, and one that fails partway leaves the next less to fetch.
-An unconfirmed body is fetched on every read.
+Every confirmed transaction paying or spending `address`, with its raw hex
+and confirming height, and the txids of those in the mempool, whose bodies
+are never fetched. Pages through the whole history, so a deposit can never
+hide behind unrelated transactions. A confirmed transaction the indexer
+lists but does not serve fails the read, so no pass decides on a history
+with it missing. Confirmed bodies are fetched one at a time and kept as
+each arrives, so a later read fetches only new ones, and one that fails
+partway leaves the next less to fetch. A read drops the bodies no read used
+for an hour.
 
 ###### Parameters
 
@@ -447,37 +281,12 @@ An unconfirmed body is fetched on every read.
 
 ###### Returns
 
-`Promise`&lt;[`HistoryTx`](#historytx)[]&gt;
+`Promise`&lt;[`History`](#history)&gt;
 
 ###### Inherited from
 
 ```ts
 EsploraBase.addressHistory
-```
-
-##### addressTxs()
-
-```ts
-addressTxs(address: string, lastSeen?: string): Promise<EsploraTx[]>;
-```
-
-Transactions paying an address, newest first. `lastSeen` pages past 25.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `address` | `string` |
-| `lastSeen?` | `string` |
-
-###### Returns
-
-`Promise`&lt;[`EsploraTx`](#esploratx)[]&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.addressTxs
 ```
 
 ##### broadcast()
@@ -579,127 +388,6 @@ Current chain tip height.
 EsploraBase.getHeight
 ```
 
-##### getOutspend()
-
-```ts
-getOutspend(txid: string, vout: number): Promise<Outspend>;
-```
-
-Whether a specific output has been spent, and by which transaction.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-| `vout` | `number` |
-
-###### Returns
-
-`Promise`&lt;[`Outspend`](#outspend-3)&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.getOutspend
-```
-
-##### getTx()
-
-```ts
-getTx(txid: string): Promise<string | null>;
-```
-
-Returns the raw transaction as hex, or `null` if not found.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;`string` \| `null`&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.getTx
-```
-
-##### getTxConfirmations()
-
-```ts
-getTxConfirmations(txid: string): Promise<number>;
-```
-
-Number of confirmations for a transaction, or `0` if unconfirmed.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;`number`&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.getTxConfirmations
-```
-
-##### getTxFee()
-
-```ts
-getTxFee(txid: string): Promise<number | null>;
-```
-
-Miner fee paid by a transaction, in satoshis, or `null` if not found.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;`number` \| `null`&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.getTxFee
-```
-
-##### getTxStatus()
-
-```ts
-getTxStatus(txid: string): Promise<TxStatus>;
-```
-
-Confirmation status of a transaction.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;[`TxStatus`](#txstatus)&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.getTxStatus
-```
-
 ##### outspend()
 
 ```ts
@@ -729,279 +417,7 @@ caps at 50. A spend the indexer no longer serves counts as none.
 EsploraBase.outspend
 ```
 
-##### scripthashTxs()
-
-```ts
-scripthashTxs(scriptHash: string, lastSeen?: string): Promise<EsploraTx[]>;
-```
-
-Transactions paying a scripthash, newest first. `lastSeen` pages past 25.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `scriptHash` | `string` |
-| `lastSeen?` | `string` |
-
-###### Returns
-
-`Promise`&lt;[`EsploraTx`](#esploratx)[]&gt;
-
-###### Inherited from
-
-```ts
-EsploraBase.scripthashTxs
-```
-
 ## Interfaces
-
-### Esplora
-
-The chain reads a swap needs, as [BitcoinEsplora](#bitcoinesplora) and
-[LiquidEsplora](#liquidesplora) provide them.
-
-Program against this rather than a concrete class, and implement it yourself
-to drive the SDK from your own indexer.
-
-#### Methods
-
-##### addressHistory()?
-
-```ts
-optional addressHistory(address: string): Promise<HistoryTx[]>;
-```
-
-Every transaction paying or spending an address, mempool included. Needed
-only to serve the driver as its `ChainClient`.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `address` | `string` |
-
-###### Returns
-
-`Promise`&lt;[`HistoryTx`](#historytx)[]&gt;
-
-##### addressTxs()
-
-```ts
-addressTxs(address: string, lastSeen?: string): Promise<EsploraTx[]>;
-```
-
-Transactions paying an address, newest first.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `address` | `string` |
-| `lastSeen?` | `string` |
-
-###### Returns
-
-`Promise`&lt;[`EsploraTx`](#esploratx)[]&gt;
-
-##### broadcast()
-
-```ts
-broadcast(txHex: string): Promise<string>;
-```
-
-Broadcasts a raw transaction (hex). Returns the broadcast txid.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txHex` | `string` |
-
-###### Returns
-
-`Promise`&lt;`string`&gt;
-
-##### getBlockHash()
-
-```ts
-getBlockHash(height: number): Promise<string>;
-```
-
-Block hash at a given height, hex-encoded.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `height` | `number` |
-
-###### Returns
-
-`Promise`&lt;`string`&gt;
-
-##### getFeeRate()
-
-```ts
-getFeeRate(target: number): Promise<number>;
-```
-
-Fee rate in sat/vB for a confirmation target, in blocks. Fractional.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `target` | `number` |
-
-###### Returns
-
-`Promise`&lt;`number`&gt;
-
-##### getHeight()
-
-```ts
-getHeight(): Promise<number>;
-```
-
-Current chain tip height.
-
-###### Returns
-
-`Promise`&lt;`number`&gt;
-
-##### getOutspend()
-
-```ts
-getOutspend(txid: string, vout: number): Promise<Outspend>;
-```
-
-Whether a specific output has been spent, and by which transaction.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-| `vout` | `number` |
-
-###### Returns
-
-`Promise`&lt;[`Outspend`](#outspend-3)&gt;
-
-##### getTx()
-
-```ts
-getTx(txid: string): Promise<string | null>;
-```
-
-Raw transaction hex, or `null` if not found.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;`string` \| `null`&gt;
-
-##### getTxConfirmations()
-
-```ts
-getTxConfirmations(txid: string): Promise<number>;
-```
-
-Number of confirmations for a transaction, or `0` if unconfirmed.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;`number`&gt;
-
-##### getTxFee()
-
-```ts
-getTxFee(txid: string): Promise<number | null>;
-```
-
-Miner fee paid by a transaction, in satoshis, or `null` if not found.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;`number` \| `null`&gt;
-
-##### getTxStatus()
-
-```ts
-getTxStatus(txid: string): Promise<TxStatus>;
-```
-
-Confirmation status of a transaction.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-
-###### Returns
-
-`Promise`&lt;[`TxStatus`](#txstatus)&gt;
-
-##### outspend()?
-
-```ts
-optional outspend(txid: string, vout: number): Promise<HistoryTx | undefined>;
-```
-
-The transaction spending an output, mempool included, or `undefined`
-while it is unspent. Needed only to serve the driver as its
-`ChainClient`.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `txid` | `string` |
-| `vout` | `number` |
-
-###### Returns
-
-`Promise`&lt;[`HistoryTx`](#historytx) \| `undefined`&gt;
-
-##### scripthashTxs()
-
-```ts
-scripthashTxs(scriptHash: string, lastSeen?: string): Promise<EsploraTx[]>;
-```
-
-Transactions paying a scripthash, newest first.
-
-###### Parameters
-
-| Parameter | Type |
-| ------ | ------ |
-| `scriptHash` | `string` |
-| `lastSeen?` | `string` |
-
-###### Returns
-
-`Promise`&lt;[`EsploraTx`](#esploratx)[]&gt;
-
-***
 
 ### EsploraOptions
 
@@ -1016,23 +432,24 @@ How an Esplora client makes its requests.
 
 ***
 
-### EsploraTx
+### History
 
-Minimal transaction record returned by address- and scripthash-lookup endpoints.
+The transactions paying or spending an address. The mempool's come as
+txids only: anyone can add to it for free, so its bodies are never read.
 
 #### Properties
 
-| Property | Type |
-| ------ | ------ |
-| <a id="property-status"></a> `status` | [`TxStatus`](#txstatus) |
-| <a id="property-txid"></a> `txid` | `string` |
+| Property | Type | Description |
+| ------ | ------ | ------ |
+| <a id="property-confirmed"></a> `confirmed` | [`HistoryTx`](#historytx)[] | Every confirmed one, with its body. |
+| <a id="property-pending"></a> `pending` | `string`[] | The txids of those in the mempool. |
 
 ***
 
 ### HistoryTx
 
-One transaction of an address's history: its raw hex and confirming height,
-`null` in the mempool. What the WASM driver's `ChainClient` reads.
+One transaction: its raw hex and confirming height, `null` in the mempool.
+What the WASM driver's `ChainClient` reads.
 
 #### Properties
 
@@ -1040,32 +457,3 @@ One transaction of an address's history: its raw hex and confirming height,
 | ------ | ------ |
 | <a id="property-height"></a> `height` | `number` \| `null` |
 | <a id="property-hex"></a> `hex` | `string` |
-
-***
-
-### Outspend
-
-Whether a specific output has been spent, and - if so - the spending transaction
-and its status.
-
-#### Properties
-
-| Property | Type |
-| ------ | ------ |
-| <a id="property-spent"></a> `spent` | `boolean` |
-| <a id="property-status-1"></a> `status?` | [`TxStatus`](#txstatus) |
-| <a id="property-txid-1"></a> `txid?` | `string` |
-| <a id="property-vin"></a> `vin?` | `number` |
-
-***
-
-### TxStatus
-
-Transaction confirmation status as returned by esplora.
-
-#### Properties
-
-| Property | Type |
-| ------ | ------ |
-| <a id="property-block_height"></a> `block_height?` | `number` |
-| <a id="property-confirmed"></a> `confirmed` | `boolean` |

@@ -1,22 +1,17 @@
-//! Liquid Esplora client and its chain-neutral [`ChainClient`] adapter.
+//! Liquid Esplora client.
 
 use std::{
     collections::{HashMap, HashSet},
     str::FromStr,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use elements::{Address, AssetId, BlockHash, Transaction, TxOut, Txid, encode};
-use esplora_client::RETRYABLE_ERROR_CODES;
 use reqwest::{Response, StatusCode};
 use serde::Deserialize;
 
-use super::{
-    AddressUtxo, ChainClient, ChainClientError, DEFAULT_TIMEOUT, EsploraError, OutpointSpend,
-    SpendingTx, retrying,
-};
+use super::{DEFAULT_TIMEOUT, EsploraError, Tip, TxState, read, retrying};
 use crate::{fee, types::Chain};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -48,15 +43,21 @@ pub struct LiquidUtxo {
     pub asset: Option<AssetId>,
 }
 
+/// How long a kept body may go unread before a history read drops it.
+const KEEP_IDLE: Duration = Duration::from_secs(3600);
+
+/// The confirmed transactions touching an address with their heights, and the
+/// txids of the unconfirmed ones.
+pub type AddressTxs = (Vec<(Transaction, u32)>, Vec<Txid>);
+
 #[derive(Debug, Clone)]
 pub struct LiquidEsplora {
     client: reqwest::Client,
     base_url: String,
-    /// Confirmed bodies already fetched, by txid. Liquid does not reorganize,
-    /// so a confirmed body never changes under its txid. An unconfirmed one
-    /// can: a txid leaves out the witness, so a block may confirm another body
-    /// under it. Clones share it.
-    txs: Arc<Mutex<HashMap<Txid, Transaction>>>,
+    /// Confirmed bodies already fetched, by txid, each with when a read last
+    /// used it. Liquid does not reorganize, so a confirmed body never changes
+    /// under its txid. Clones share it.
+    txs: Arc<Mutex<HashMap<Txid, (Transaction, Instant)>>>,
 }
 
 impl LiquidEsplora {
@@ -81,14 +82,7 @@ impl LiquidEsplora {
 
     /// A read, asked again on the same answers as Bitcoin's.
     async fn get(&self, url: &str) -> Result<Response, reqwest::Error> {
-        retrying(
-            || self.client.get(url).send(),
-            |result| {
-                matches!(result, Ok(response)
-                    if RETRYABLE_ERROR_CODES.contains(&response.status().as_u16()))
-            },
-        )
-        .await
+        read(&self.client, url).await
     }
 
     pub async fn get_fee_rate(&self, target: usize) -> Result<f64, EsploraError> {
@@ -120,7 +114,8 @@ impl LiquidEsplora {
             .await?)
     }
 
-    pub async fn get_tx_confirmations(&self, txid: &Txid) -> Result<Option<u32>, EsploraError> {
+    /// Where the explorer has `txid`, or `None` if it does not know it.
+    pub async fn get_tx_state(&self, txid: &Txid) -> Result<Option<TxState>, EsploraError> {
         // `/tx/:txid/status` reports an unknown txid as unconfirmed; `/tx/:txid` 404s.
         let response = self.get(&format!("{}/tx/{txid}", self.base_url)).await?;
         if response.status() == StatusCode::NOT_FOUND {
@@ -132,11 +127,10 @@ impl LiquidEsplora {
             .await?;
         let status = serde_json::from_value::<ApiTxStatus>(tx["status"].clone())
             .map_err(|e| EsploraError::InvalidResponse(format!("transaction status: {e}")))?;
-        let Some(block_height) = status.confirmation_height() else {
-            return Ok(Some(0));
-        };
-        let tip = self.get_height().await?;
-        Ok(Some(tip.saturating_sub(block_height) + 1))
+        Ok(Some(match status.confirmation_height() {
+            Some(height) => TxState::Confirmed(height),
+            None => TxState::Mempool,
+        }))
     }
 
     pub async fn get_tx(&self, txid: &Txid) -> Result<Option<Transaction>, EsploraError> {
@@ -179,6 +173,30 @@ impl LiquidEsplora {
         raw.trim()
             .parse()
             .map_err(|e| EsploraError::InvalidResponse(format!("block height: {e}")))
+    }
+
+    pub async fn get_tip(&self) -> Result<Tip, EsploraError> {
+        #[derive(Debug, Deserialize)]
+        struct ApiBlock {
+            height: u32,
+            timestamp: u64,
+        }
+
+        // Esplora lists the newest block first.
+        let blocks = self
+            .get(&format!("{}/blocks", self.base_url))
+            .await?
+            .error_for_status()?
+            .json::<Vec<ApiBlock>>()
+            .await?;
+        let tip = blocks
+            .into_iter()
+            .next()
+            .ok_or_else(|| EsploraError::InvalidResponse("no blocks".to_owned()))?;
+        Ok(Tip {
+            height: tip.height,
+            time: tip.timestamp,
+        })
     }
 
     /// Block hash at `height`, as reported by Esplora.
@@ -269,43 +287,73 @@ impl LiquidEsplora {
             .collect())
     }
 
-    /// Every transaction touching `address` with its confirmation height,
-    /// newest first, paged to the end. A confirmed body is fetched once and
-    /// kept as it arrives, so a read that fails partway leaves the next one
-    /// less to fetch. An unconfirmed body is fetched on every read. An entry
-    /// whose body the explorer no longer serves is skipped.
-    pub async fn address_txs(
-        &self,
-        address: &Address,
-    ) -> Result<Vec<(Transaction, Option<u32>)>, EsploraError> {
-        let history = self.history(address).await?;
-        let mut found = Vec::with_capacity(history.len());
-        for (txid, height) in history {
-            let kept = height.and_then(|_| {
-                let txs = self.txs.lock().unwrap_or_else(PoisonError::into_inner);
-                txs.get(&txid).cloned()
-            });
-            let tx = match kept {
-                Some(tx) => tx,
-                None => {
-                    let Some(tx) = self.get_tx(&txid).await? else {
-                        continue;
-                    };
-                    if height.is_some() {
-                        let mut txs = self.txs.lock().unwrap_or_else(PoisonError::into_inner);
-                        txs.insert(txid, tx.clone());
-                    }
-                    tx
-                }
+    /// Every confirmed transaction touching `address` with its height, newest
+    /// first, and the txids of the unconfirmed ones, whose bodies are never
+    /// fetched. A body is kept until no read uses it for an hour. A confirmed
+    /// entry the explorer lists but does not serve fails the read.
+    pub async fn address_txs(&self, address: &Address) -> Result<AddressTxs, EsploraError> {
+        let mut confirmed = Vec::new();
+        let mut pending = Vec::new();
+        for (txid, height) in self.history(address, true).await? {
+            let Some(height) = height else {
+                pending.push(txid);
+                continue;
             };
-            found.push((tx, height));
+            confirmed.push((self.confirmed_body(&txid).await?, height));
         }
-        Ok(found)
+        self.sweep();
+        Ok((confirmed, pending))
+    }
+
+    /// Every confirmed transaction touching `address`, newest first, paged to
+    /// the end. Its mempool is never asked. Bodies are kept, and an entry not
+    /// served fails the read, as in `address_txs`.
+    pub async fn confirmed_txs(&self, address: &Address) -> Result<Vec<Transaction>, EsploraError> {
+        let mut txs = Vec::new();
+        for (txid, _) in self.history(address, false).await? {
+            txs.push(self.confirmed_body(&txid).await?);
+        }
+        self.sweep();
+        Ok(txs)
+    }
+
+    /// The body of a confirmed transaction, fetched once and then kept. One the
+    /// history listed but the explorer does not serve is an error, so no caller
+    /// decides on a history with a confirmed transaction missing.
+    async fn confirmed_body(&self, txid: &Txid) -> Result<Transaction, EsploraError> {
+        let kept = self.kept().get_mut(txid).map(|(tx, used)| {
+            *used = Instant::now();
+            tx.clone()
+        });
+        if let Some(tx) = kept {
+            return Ok(tx);
+        }
+        let tx = self.get_tx(txid).await?.ok_or_else(|| {
+            EsploraError::InvalidResponse(format!(
+                "confirmed transaction {txid} listed but not served"
+            ))
+        })?;
+        self.kept().insert(*txid, (tx.clone(), Instant::now()));
+        Ok(tx)
+    }
+
+    /// Drops the bodies no read used for `KEEP_IDLE`.
+    fn sweep(&self) {
+        self.kept()
+            .retain(|_, (_, used)| used.elapsed() < KEEP_IDLE);
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, HashMap<Txid, (Transaction, Instant)>> {
+        self.txs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Txid and confirmation height of every transaction touching `address`,
-    /// newest first, paged to the end.
-    async fn history(&self, address: &Address) -> Result<Vec<(Txid, Option<u32>)>, EsploraError> {
+    /// newest first, paged to the end, led by the mempool's when `mempool`.
+    async fn history(
+        &self,
+        address: &Address,
+        mempool: bool,
+    ) -> Result<Vec<(Txid, Option<u32>)>, EsploraError> {
         #[derive(Deserialize)]
         struct ApiTx {
             txid: Txid,
@@ -315,9 +363,12 @@ impl LiquidEsplora {
         let mut txs = Vec::new();
         let mut last_seen: Option<Txid> = None;
         loop {
-            let path = match last_seen {
-                Some(txid) => format!("{}/address/{address}/txs/chain/{txid}", self.base_url),
-                None => format!("{}/address/{address}/txs", self.base_url),
+            let path = match (last_seen, mempool) {
+                (Some(txid), _) => {
+                    format!("{}/address/{address}/txs/chain/{txid}", self.base_url)
+                }
+                (None, true) => format!("{}/address/{address}/txs", self.base_url),
+                (None, false) => format!("{}/address/{address}/txs/chain", self.base_url),
             };
             let page: Vec<ApiTx> = self.get(&path).await?.error_for_status()?.json().await?;
             let confirmed = page.iter().filter(|tx| tx.status.confirmed).count();
@@ -346,111 +397,9 @@ impl LiquidEsplora {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct LiquidChainClient(LiquidEsplora);
-
-impl LiquidChainClient {
-    pub fn new(url: &str) -> Self {
-        Self(LiquidEsplora::new(url))
-    }
-
-    pub fn esplora(&self) -> &LiquidEsplora {
-        &self.0
-    }
-}
-
-#[async_trait]
-impl ChainClient for LiquidChainClient {
-    async fn get_fee_rate(&self, target: usize) -> Result<f64, ChainClientError> {
-        Ok(self.0.get_fee_rate(target).await?)
-    }
-
-    async fn get_tx_confirmations(&self, txid: &str) -> Result<Option<u32>, ChainClientError> {
-        Ok(self.0.get_tx_confirmations(&parse_txid(txid)?).await?)
-    }
-
-    async fn get_tx(&self, txid: &str) -> Result<Option<String>, ChainClientError> {
-        Ok(self
-            .0
-            .get_tx(&parse_txid(txid)?)
-            .await?
-            .map(|tx| hex::encode(encode::serialize(&tx))))
-    }
-
-    async fn broadcast(&self, tx_hex: &str) -> Result<String, ChainClientError> {
-        let bytes = hex::decode(tx_hex)
-            .map_err(|e| ChainClientError::Other(anyhow::anyhow!("invalid Liquid tx hex: {e}")))?;
-        let tx: Transaction = encode::deserialize(&bytes).map_err(|e| {
-            ChainClientError::Other(anyhow::anyhow!("invalid Liquid transaction: {e}"))
-        })?;
-        Ok(self.0.broadcast(&tx).await?.to_string())
-    }
-
-    async fn get_height(&self) -> Result<u32, ChainClientError> {
-        Ok(self.0.get_height().await?)
-    }
-
-    async fn get_confirmation_height(&self, txid: &str) -> Result<Option<u32>, ChainClientError> {
-        Ok(self.0.get_confirmation_height(&parse_txid(txid)?).await?)
-    }
-
-    async fn address_utxos(&self, address: &str) -> Result<Vec<AddressUtxo>, ChainClientError> {
-        let utxos = self.0.address_utxos(&parse_address(address)?).await?;
-        Ok(utxos
-            .into_iter()
-            .map(|utxo| AddressUtxo {
-                txid: utxo.txid.to_string(),
-                vout: utxo.vout,
-                value: utxo.value,
-            })
-            .collect())
-    }
-
-    async fn outpoint_spend(
-        &self,
-        txid: &str,
-        vout: u32,
-    ) -> Result<OutpointSpend, ChainClientError> {
-        let Some(outspend) = self.0.get_outspend(&parse_txid(txid)?, vout).await? else {
-            return Ok(OutpointSpend::Unspent);
-        };
-        let (spending_txid, vin) = (outspend.txid, outspend.vin);
-        let confirmations = self
-            .0
-            .get_tx_confirmations(&spending_txid)
-            .await?
-            .unwrap_or(0);
-        // The backend itself reported this txid as the spender, so a missing
-        // body is an inconsistent backend.
-        let Some(tx) = self.0.get_tx(&spending_txid).await? else {
-            return Err(ChainClientError::Other(anyhow::anyhow!(
-                "spending tx {spending_txid} reported by outspend but not found"
-            )));
-        };
-        let tx_hex = hex::encode(encode::serialize(&tx));
-        Ok(OutpointSpend::Spent(SpendingTx {
-            txid: spending_txid.to_string(),
-            vin,
-            confirmations,
-            tx_hex,
-        }))
-    }
-}
-
-fn parse_txid(txid: &str) -> Result<Txid, ChainClientError> {
-    Txid::from_str(txid)
-        .map_err(|e| ChainClientError::Other(anyhow::anyhow!("invalid Liquid txid {txid}: {e}")))
-}
-
 fn parse_block_hash(value: &str, height: u32) -> Result<BlockHash, EsploraError> {
     BlockHash::from_str(value)
         .map_err(|e| EsploraError::InvalidResponse(format!("block hash at height {height}: {e}")))
-}
-
-fn parse_address(address: &str) -> Result<Address, ChainClientError> {
-    Address::from_str(address).map_err(|e| {
-        ChainClientError::Other(anyhow::anyhow!("invalid Liquid address {address}: {e}"))
-    })
 }
 
 fn convert_fee_rate(target: usize, estimates: HashMap<u16, f64>) -> Option<f64> {
@@ -465,6 +414,7 @@ fn convert_fee_rate(target: usize, estimates: HashMap<u16, f64>) -> Option<f64> 
 mod tests {
     use elements::{AddressParams, LockTime, Script};
     use serde_json::json;
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
 
     use super::*;
     use crate::esplora::tests::{answering, serving};
@@ -499,6 +449,99 @@ mod tests {
 
         let vouts: Vec<u32> = utxos.iter().map(|utxo| utxo.vout).collect();
         assert_eq!(vouts, [0, 1]);
+    }
+
+    #[tokio::test]
+    async fn reads_the_tip_from_the_newest_block() {
+        let server = serving(
+            "/blocks",
+            json!([
+                { "id": "aa", "height": 3_500_001, "timestamp": 1_793_893_274, "tx_count": 2 },
+                { "id": "bb", "height": 3_500_000, "timestamp": 1_793_893_214, "tx_count": 3 },
+            ]),
+        )
+        .await;
+
+        let tip = LiquidEsplora::new(&server.uri()).get_tip().await.unwrap();
+
+        assert_eq!(
+            tip,
+            Tip {
+                height: 3_500_001,
+                time: 1_793_893_274,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn tells_a_confirmed_transaction_from_a_mempool_and_an_unknown_one() {
+        let txid = tx().txid();
+        let state = |status: serde_json::Value| async move {
+            let server = serving(&format!("/tx/{txid}"), json!({ "status": status })).await;
+            LiquidEsplora::new(&server.uri())
+                .get_tx_state(&txid)
+                .await
+                .unwrap()
+        };
+        let unknown = answering(&format!("/tx/{txid}"), &[404]).await;
+
+        assert_eq!(
+            state(json!({ "confirmed": true, "block_height": 7 })).await,
+            Some(TxState::Confirmed(7))
+        );
+        assert_eq!(
+            state(json!({ "confirmed": false })).await,
+            Some(TxState::Mempool)
+        );
+        assert_eq!(
+            LiquidEsplora::new(&unknown.uri())
+                .get_tx_state(&txid)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_the_confirmed_history_without_asking_the_mempool_and_fetches_a_body_once() {
+        let address = Address::p2sh(&Script::new(), None, &AddressParams::LIQUID);
+        let txid = tx().txid();
+        let server = serving(
+            &format!("/address/{address}/txs/chain"),
+            json!([{ "txid": txid, "status": { "confirmed": true, "block_height": 7 } }]),
+        )
+        .await;
+        Mock::given(path(format!("/tx/{txid}/hex")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(hex::encode(encode::serialize(&tx()))),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let esplora = LiquidEsplora::new(&server.uri());
+
+        let first = esplora.confirmed_txs(&address).await.unwrap();
+        let second = esplora.confirmed_txs(&address).await.unwrap();
+
+        assert_eq!(first, [tx()]);
+        assert_eq!(second, [tx()]);
+    }
+
+    #[tokio::test]
+    async fn fails_a_history_listing_a_confirmed_transaction_it_does_not_serve() {
+        let address = Address::p2sh(&Script::new(), None, &AddressParams::LIQUID);
+        let txid = tx().txid();
+        let server = serving(
+            &format!("/address/{address}/txs"),
+            json!([{ "txid": txid, "status": { "confirmed": true, "block_height": 7 } }]),
+        )
+        .await;
+
+        let read = LiquidEsplora::new(&server.uri())
+            .address_txs(&address)
+            .await;
+
+        assert!(matches!(read, Err(EsploraError::InvalidResponse(_))));
     }
 
     #[tokio::test]

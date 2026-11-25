@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.13.0]
+
+- **Breaking:** `addressHistory` resolves to a `History`: confirmed
+  transactions with their bodies, mempool ones by txid only.
+- **Breaking:** A payment counts once it confirms. The `Funding` status gains
+  `pending` while one waits, which holds off the cancel, and `Confirming`
+  starts at one confirmation.
+- **Breaking:** `funds()` lists an output once it confirms, where an
+  unconfirmed one showed as `Locked` with a null `at`.
+- **Breaking:** `BitcoinEsplora` and `LiquidEsplora` keep only the driver's
+  `ChainClient` methods and `getBlockHash`. `getTx`, `getTxFee`, `getTxStatus`,
+  `getOutspend`, `getTxConfirmations`, `scripthashTxs` and `addressTxs` are
+  removed, and so are the `Esplora`, `EsploraTx`, `TxStatus` and `Outspend`
+  types. Another client implements `ChainClient` instead of `Esplora`.
+- `addressHistory` on `BitcoinEsplora` and `LiquidEsplora` throws when Esplora
+  lists a confirmed transaction it does not serve, where it left the
+  transaction out.
+- A SwapIn asks the server to cancel past `expires_at` only after two passes
+  in a row see nothing under its script.
+
 ## [1.12.1]
 
 No changes.

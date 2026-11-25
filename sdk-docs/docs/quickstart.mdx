@@ -78,6 +78,9 @@ const driver = new Driver(new SwapContext(wallet), client, new MemoryStore())
 | `MemoryStore`                               | the swap records, forgotten on exit; a real app passes a durable store                        |
 | Signals                                     | the server's WebSocket, which wakes the driver when a swap moves; without it the driver polls |
 
+The client, the Esplora, the store and the signals can each be
+[your own](bring-your-own.mdx).
+
 ## 2. Quote
 
 <Code>

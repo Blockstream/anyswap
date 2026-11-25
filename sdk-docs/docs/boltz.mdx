@@ -49,11 +49,11 @@ amount, a second deposit, a late one.
 
 ## Migrating
 
-|             | Coming from Boltz                                                                                                                                                 |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Goes away   | generating keys and preimages, checking scripts, watching addresses, building claims and refunds, event handlers, the loop per swap and the restore wiring        |
-| You write   | the setup, a [store](recovery.mdx#the-store) over your database, and a [chain client](platforms.mdx#your-own-chain-client) if your chain data comes from Electrum |
-| Stays yours | the Lightning node and the addresses: mint the SwapIn invoice, pay the SwapOut hold invoice, give claim and refund addresses                                      |
+|             | Coming from Boltz                                                                                                                                                    |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Goes away   | generating keys and preimages, checking scripts, watching addresses, building claims and refunds, event handlers, the loop per swap and the restore wiring           |
+| You write   | the setup, a [store](recovery.mdx#the-store) over your database, and a [chain client](bring-your-own.mdx#chain-client) if your chain data does not come from Esplora |
+| Stays yours | the Lightning node and the addresses: mint the SwapIn invoice, pay the SwapOut hold invoice, give claim and refund addresses                                         |
 
 Map your UI to the [statuses](swaps.mdx#statuses), not to Boltz events. Like
 the Boltz clients, the SDK holds no funds: any wallet provides the addresses.

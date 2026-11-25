@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.13.0]
+
+- **Breaking:** `AddressUtxo` is removed, and `BitcoinEsplora` and
+  `LiquidEsplora` gain `confirmed_txs`, the raw confirmed transactions touching
+  an address.
+- **Breaking:** `ChainClient::address_history` returns a `History`: confirmed
+  transactions with their bodies, mempool ones by txid only.
+- **Breaking:** A payment counts once it confirms. `Status::Funding` gains
+  `pending` while one waits, which holds off the cancel, and `Confirming`
+  starts at one confirmation.
+- **Breaking:** `funds` lists an output once it confirms, where an unconfirmed
+  one showed as `Locked` with no `at`.
+- **Breaking:** `LiquidEsplora::address_txs` returns the confirmed
+  transactions and the txids of the unconfirmed ones apart.
+- **Breaking:** `esplora` drops `ChainClient`, `ChainClientError`,
+  `BitcoinChainClient`, `LiquidChainClient`, `OutpointSpend`, `SpendingTx` and
+  `Utxo`.
+- **Breaking:** `BitcoinEsplora::get_tx_state` and `LiquidEsplora::get_tx_state`
+  replace `get_tx_confirmations`. They tell a transaction the explorer does not
+  know from one in the mempool or confirmed at a height, without reading the
+  tip.
+- A SwapIn asks the server to cancel past `expires_at` only after two passes
+  in a row see nothing under its script.
+
+### Minor
+
+- `LiquidEsplora` drops a kept transaction body after an hour without a read.
+- `BitcoinEsplora::get_tip` and `LiquidEsplora::get_tip` return the explorer's
+  newest block as a `Tip`, its height and timestamp.
+- `LiquidEsplora::address_txs` and `LiquidEsplora::confirmed_txs` fail when the
+  explorer lists a confirmed transaction it does not serve, where they left the
+  transaction out.
+
 ## [1.12.1]
 
 No changes.

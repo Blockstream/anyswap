@@ -9,7 +9,6 @@ edition = "2024"
 
 [dependencies]
 anyhow = { workspace = true }
-async-trait = { workspace = true, optional = true }
 bitcoin = { workspace = true }
 elements = { workspace = true }
 esplora-client = { workspace = true, optional = true }
@@ -31,7 +30,7 @@ reqwest = { workspace = true, optional = true }
 js-sys = "0.3"
 
 [features]
-esplora = ["dep:esplora-client", "dep:reqwest", "dep:async-trait", "dep:serde_json"]
+esplora = ["dep:esplora-client", "dep:reqwest", "dep:serde_json"]
 openapi = ["dep:utoipa"]
 
 [dev-dependencies]

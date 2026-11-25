@@ -217,6 +217,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         let funding = |expires_at| Status::Funding {
             expires_at,
             cancel_sent: false,
+            pending: false,
         };
         let server_status = Some(state.status.clone());
         let record = match side {
