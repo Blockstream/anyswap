@@ -28,7 +28,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "anyswap-core"
-version = "1.13.0"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -37,6 +37,7 @@ dependencies = [
  "hex",
  "js-sys",
  "lightning-invoice",
+ "miniscript",
  "reqwest",
  "secp256k1 0.33.1",
  "serde",
@@ -53,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "anyswap-sdk"
-version = "1.13.0"
+version = "1.14.0"
 dependencies = [
  "anyhow",
  "anyswap-core",
@@ -82,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "anyswap-wasm"
-version = "1.13.0"
+version = "1.14.0"
 dependencies = [
  "anyswap-sdk",
  "async-trait",
@@ -212,7 +213,6 @@ dependencies = [
  "bitcoin-io",
  "bitcoin-units",
  "bitcoin_hashes 0.14.101",
- "bitcoinconsensus",
  "hex-conservative 0.2.2",
  "hex_lit",
  "secp256k1 0.29.1",
@@ -282,15 +282,6 @@ dependencies = [
  "bitcoin-internals",
  "hex-conservative 1.2.0",
  "serde",
-]
-
-[[package]]
-name = "bitcoinconsensus"
-version = "0.105.0+25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f260ac8fb2c621329013fc0ed371c940fcc512552dcbcb9095ed0179098c9e18"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -1166,6 +1157,16 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "miniscript"
+version = "12.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8343cc1ef1408bd9bdbf69f7aef47017dfab7e6349ec26fddf62e0e9fb5a4cf"
+dependencies = [
+ "bech32",
+ "bitcoin",
+]
 
 [[package]]
 name = "mio"

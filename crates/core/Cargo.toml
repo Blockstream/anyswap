@@ -34,7 +34,7 @@ esplora = ["dep:esplora-client", "dep:reqwest", "dep:serde_json"]
 openapi = ["dep:utoipa"]
 
 [dev-dependencies]
-bitcoin = { workspace = true, features = ["bitcoinconsensus"] }
+miniscript = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = "0.6"

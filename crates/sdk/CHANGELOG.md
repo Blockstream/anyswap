@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.14.0]
+
+- `transaction::bitcoin`'s `spend_by_keypath`, `claim_by_preimage` and
+  `refund_by_csv` charge the fee rate on the vsize rounded up, as Bitcoin Core
+  prices it, so a claim or refund built at the mempool's minimum fee rate is no
+  longer refused.
+
 ## [1.13.0]
 
 - **Breaking:** `AddressUtxo` is removed, and `BitcoinEsplora` and

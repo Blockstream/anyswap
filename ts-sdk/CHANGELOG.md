@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.14.0]
+
+No changes.
+
 ## [1.13.0]
 
 - **Breaking:** `addressHistory` resolves to a `History`: confirmed

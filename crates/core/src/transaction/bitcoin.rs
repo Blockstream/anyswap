@@ -161,13 +161,15 @@ pub fn refund_by_csv(
 
 /// Two-pass fee estimator. The first pass uses `estimate=true` (caller should use
 /// dummy constants instead of real data), the second pass uses `estimate=false`.
+/// The fee is charged on the vsize rounded up, as Bitcoin Core prices it; on the
+/// raw weight it falls short whenever the weight is not a multiple of four.
 fn build_with_fee(
     fee_rate: FeeRate,
     build: impl Fn(u64, bool) -> Result<Transaction, TxError>,
 ) -> Result<Transaction, TxError> {
     let tx = build(0, true)?;
     let fee = fee_rate
-        .checked_mul_by_weight(tx.weight())
+        .fee_vb(tx.vsize() as u64)
         .map(|a| a.to_sat())
         .ok_or(TxError::FeeOverflow)?;
     build(fee, false)
@@ -389,6 +391,7 @@ mod tests {
         PubkeyHash, ScriptHash, Txid, WPubkeyHash, WScriptHash, hashes::sha256,
         secp256k1::XOnlyPublicKey,
     };
+    use miniscript::interpreter::{self, Interpreter};
 
     use super::*;
 
@@ -453,15 +456,35 @@ mod tests {
             .collect()
     }
 
+    /// Runs every input's witness against the swap output with miniscript's
+    /// interpreter. `Transaction::verify` cannot stand in for it: the
+    /// libbitcoinconsensus it wraps has no Taproot flag and passes any witness
+    /// on a v1 output.
+    fn spends(tx: &Transaction, f: &Fixture) -> Result<(), interpreter::Error> {
+        let prevouts: Vec<TxOut> = tx
+            .input
+            .iter()
+            .map(|_| make_prevout(f.input_value, &f.script))
+            .collect();
+        let all = Prevouts::All(&prevouts);
+        for (i, input) in tx.input.iter().enumerate() {
+            let interpreter = Interpreter::from_txdata(
+                &prevouts[i].script_pubkey,
+                &input.script_sig,
+                &input.witness,
+                input.sequence,
+                tx.lock_time,
+            )?;
+            for constraint in interpreter.iter(crate::secp(), tx, i, &all) {
+                constraint?;
+            }
+        }
+        Ok(())
+    }
+
     fn assert_spends(tx: &Transaction, f: &Fixture) {
-        let prevout = make_prevout(f.input_value, &f.script);
-        tx.verify(|outpoint| {
-            tx.input
-                .iter()
-                .any(|i| i.previous_output == *outpoint)
-                .then(|| prevout.clone())
-        })
-        .expect("spending tx must verify against the swap output(s)");
+        assert!(tx.version >= transaction::Version::TWO);
+        spends(tx, f).expect("spending tx must satisfy the swap output(s)");
     }
 
     #[test]
@@ -562,6 +585,79 @@ mod tests {
         .unwrap();
         assert_eq!(csv.input.len(), 3);
         assert_spends(&csv, &f);
+    }
+
+    #[test]
+    fn keypath_spend_changed_after_signing_does_not_spend() {
+        let f = fixture();
+        let mut tx = spend_by_keypath(
+            &inputs(&f, 1),
+            &f.script,
+            &f.claim_sk,
+            &f.refund_sk,
+            &f.destination,
+            f.fee_rate,
+        )
+        .unwrap();
+        tx.output[0].value -= Amount::from_sat(1);
+        assert!(spends(&tx, &f).is_err());
+    }
+
+    #[test]
+    fn claim_with_a_wrong_preimage_does_not_spend() {
+        let f = fixture();
+        let tx = claim_by_preimage(
+            &inputs(&f, 1),
+            &f.script,
+            &f.claim_sk,
+            &[0; 32],
+            &f.destination,
+            f.fee_rate,
+        )
+        .unwrap();
+        assert!(spends(&tx, &f).is_err());
+    }
+
+    #[test]
+    fn claim_signed_by_the_refund_key_does_not_spend() {
+        let f = fixture();
+        let tx = claim_by_preimage(
+            &inputs(&f, 1),
+            &f.script,
+            &f.refund_sk,
+            &f.preimage,
+            &f.destination,
+            f.fee_rate,
+        )
+        .unwrap();
+        assert!(spends(&tx, &f).is_err());
+    }
+
+    #[test]
+    fn refund_spends_only_once_its_csv_delay_passes() {
+        let f = fixture();
+        let refund = |csv: u32| {
+            let inputs = inputs(&f, 1);
+            let mut tx = build_tx(
+                &inputs,
+                &f.destination,
+                1_000,
+                Sequence::from_consensus(csv),
+            )
+            .unwrap();
+            let leaf_hash =
+                TapLeafHash::from_script(f.script.refund_script(), LeafVersion::TapScript);
+            let prevouts = make_prevouts(&inputs, &f.script);
+            let sighash = script_path_sighashes(&tx, &prevouts, leaf_hash).unwrap()[0];
+            let witness = &mut tx.input[0].witness;
+            witness.push(schnorr_sign(&sighash, &f.refund_sk));
+            witness.push(f.script.refund_script().as_bytes());
+            witness.push(f.script.refund_control_block().serialize());
+            tx
+        };
+        let delay = f.script.csv_blocks();
+        assert!(spends(&refund(delay), &f).is_ok());
+        assert!(spends(&refund(delay - 1), &f).is_err());
     }
 
     fn opening_tx(f: &Fixture, num_inputs: usize) -> Transaction {
@@ -669,6 +765,38 @@ mod tests {
         let quoted = crate::fee::bitcoin::base_fee(crate::types::SwapType::SwapIn, rate, 1.0);
 
         assert!(paid <= quoted, "claim pays {paid}, quote is {quoted}");
+    }
+
+    #[test]
+    fn spends_pay_their_rate_on_vsize() {
+        let f = fixture();
+        let rate = sat_per_vb(2.0).unwrap();
+        let input = inputs(&f, 1);
+        let destination = &f.destination;
+        let spends = [
+            spend_by_keypath(
+                &input,
+                &f.script,
+                &f.claim_sk,
+                &f.refund_sk,
+                destination,
+                rate,
+            ),
+            claim_by_preimage(
+                &input,
+                &f.script,
+                &f.claim_sk,
+                &f.preimage,
+                destination,
+                rate,
+            ),
+            refund_by_csv(&input, &f.script, &f.refund_sk, destination, rate),
+        ];
+        for tx in spends {
+            let tx = tx.unwrap();
+            let paid = bitcoin_tx_fee(&tx, f.input_value.to_sat()).unwrap();
+            assert_eq!(paid, 2 * tx.vsize() as u64);
+        }
     }
 
     #[test]
