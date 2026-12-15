@@ -1,33 +1,34 @@
-import type {
-  ChainClient,
-  ServerClient,
-  Signals,
-} from "@blockstream/anyswap-wasm";
+import * as bindings from "@blockstream/anyswap-wasm";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { AnySwapClient, type SwapSignals } from "./api";
-import { SwapContext } from "./context";
-import { Driver, DriverError, MemoryStore } from "./driver";
-import { BitcoinEsplora } from "./esplora";
-import { Chain, SwapNetwork } from "./types";
-import { generateMnemonic } from "./utils";
-import { Wallet } from "./wallet";
-import { initializeWasm } from "./wasm";
-
-type ListedTx = {
-  txid: string;
-  status: { confirmed: boolean; block_height?: number };
-};
+import * as sdk from "./index";
+import {
+  AnySwapClient,
+  BitcoinEsplora,
+  Driver,
+  MemoryStore,
+  SwapContext,
+  Wallet,
+  WebSocketSignals,
+  generateMnemonic,
+  initializeWasm,
+  isAnySwapError,
+  isDriverError,
+  type ChainClient,
+  type ChainConfig,
+  type ServerClient,
+  type Signals,
+  type SwapRecord,
+  type SwapStore,
+} from "./index";
 
 let wallet: Wallet;
 
 beforeAll(async () => {
   await initializeWasm();
-  wallet = Wallet.fromMnemonic(generateMnemonic(12), SwapNetwork.Regtest);
+  wallet = Wallet.fromMnemonic(generateMnemonic(12), "regtest");
 });
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status });
-}
 
 async function waitFor(predicate: () => boolean): Promise<void> {
   for (let i = 0; i < 100 && !predicate(); i++) {
@@ -36,68 +37,105 @@ async function waitFor(predicate: () => boolean): Promise<void> {
   expect(predicate()).toBe(true);
 }
 
-describe("the wasm driver's interfaces", () => {
-  it("are satisfied by the client, its signals and the esplora as they are", () => {
-    const client = new AnySwapClient("http://server.test", { wallet });
-    const server: ServerClient = client;
-    const chain: ChainClient = new BitcoinEsplora("http://esplora.test");
-    const signals: (s: SwapSignals) => Signals = (s) => s;
-    expect(server).toBe(client);
-    expect(chain).toBeInstanceOf(BitcoinEsplora);
-    expect(signals).toBeTypeOf("function");
-  });
-
-  it("listSwaps sends the raw query and skips what is unset", async () => {
-    const fetchFn = vi.fn(async (_input: Parameters<typeof fetch>[0]) =>
-      json({ swaps: [], pagination: {} }),
+describe("the package", () => {
+  it("exports every runtime value of the bindings but their loader's", () => {
+    const loader = ["default", "initSync", "start"];
+    const glue = /^(IntoUnderlying|__)/;
+    const missing = Object.keys(bindings).filter(
+      (name) => !loader.includes(name) && !glue.test(name) && !(name in sdk),
     );
-    const client = new AnySwapClient("http://server.test", {
-      wallet,
-      fetchFn,
-    });
+    expect(missing).toEqual([]);
+  });
+});
 
-    await client.listSwaps({
-      user_id: "u",
-      limit: 100,
-      offset: 0,
-      is_active: null,
-      status: "Claimed,Refunded",
-      with_create_request: true,
-    });
-
-    const url = new URL(String(fetchFn.mock.calls[0]?.[0]));
-    expect(url.pathname).toBe("/v1/swap");
-    expect([...url.searchParams.entries()]).toEqual([
-      ["user_id", "u"],
-      ["limit", "100"],
-      ["offset", "0"],
-      ["status", "Claimed,Refunded"],
-      ["with_create_request", "true"],
-    ]);
+describe("the SDK's own clients", () => {
+  it("are the driver's interfaces as they are", () => {
+    const server: ServerClient = new AnySwapClient(
+      "http://server.test",
+    ).withWallet(wallet);
+    const chain: ChainClient = new BitcoinEsplora("http://esplora.test");
+    const store: SwapStore = new MemoryStore();
+    const signals: (s: WebSocketSignals) => Signals = (s) => s;
+    expect([server, chain, store, signals]).toHaveLength(4);
   });
 
-  it("signals queues every pushed swap id until next takes it", async () => {
+  it("fail a server request unanswered past the client's timeout", async () => {
+    const silent = createServer(() => {});
+    await new Promise<void>((resolve) =>
+      silent.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = silent.address() as AddressInfo;
+    try {
+      const client = new AnySwapClient(`http://127.0.0.1:${port}`, 0.2);
+      await expect(client.getInfo()).rejects.toSatisfy(isAnySwapError);
+    } finally {
+      silent.closeAllConnections();
+      silent.close();
+    }
+  });
+
+  it("send the integrator JWT with a create", async () => {
+    let jwt: string | string[] | undefined;
+    const server = createServer((req, res) => {
+      jwt = req.headers["x-anyswap-integrator-jwt"];
+      res.writeHead(201).end();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const { port } = server.address() as AddressInfo;
+    try {
+      const client = new AnySwapClient(`http://127.0.0.1:${port}`).withWallet(
+        wallet,
+      );
+      await client.createSwap(
+        {
+          protocol_version: "3.0.0",
+          swap_id: "11111111-1111-4111-8111-111111111111",
+          user_id: wallet.userId,
+          source_chain: null,
+          source_asset_id: null,
+          dest_chain: "bitcoin",
+          dest_asset_id: "btc",
+          receive_amount: "900",
+          send_amount: "1000",
+        },
+        "signed",
+      );
+      expect(jwt).toBe("signed");
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("WebSocketSignals", () => {
+  it("queues every pushed swap id until next takes it", async () => {
     let socket: FakeWebSocket | undefined;
+    let url: string | undefined;
     class FakeWebSocket {
       onopen: (() => void) | null = null;
       onmessage: ((event: { data: unknown }) => void) | null = null;
       onclose: (() => void) | null = null;
 
-      constructor(_url: string) {
+      constructor(opened: string) {
         socket = this;
+        url = opened;
       }
 
       close() {}
     }
     vi.stubGlobal("WebSocket", FakeWebSocket);
-    const client = new AnySwapClient("http://server.test", { wallet });
+    const client = new AnySwapClient("http://server.test").withWallet(wallet);
     const push = (swap_id: string) =>
       socket?.onmessage?.({ data: JSON.stringify({ swap_id, status: "x" }) });
 
-    const signals = client.signals();
+    const signals = new WebSocketSignals(client);
     await waitFor(() => socket !== undefined);
+    expect(url).toMatch(`ws://server.test/v1/subscribe/${wallet.userId}?`);
     socket?.onopen?.();
     push("a");
+    socket?.onmessage?.({ data: "not json" });
     push("b");
     expect(await signals.next()).toBe("a");
     expect(await signals.next()).toBe("b");
@@ -111,123 +149,10 @@ describe("the wasm driver's interfaces", () => {
     vi.unstubAllGlobals();
   });
 
-  it("addressHistory pages through the chain and names the mempool by txid", async () => {
-    const confirmed = (n: number): ListedTx => ({
-      txid: `c${n}`,
-      status: { confirmed: true, block_height: 100 + n },
-    });
-    const page1: ListedTx[] = [
-      { txid: "m1", status: { confirmed: false } },
-      { txid: "m2", status: { confirmed: false } },
-      ...Array.from({ length: 25 }, (_, i) => confirmed(i + 1)),
-    ];
-    const page2 = [confirmed(26)];
-    const fetchFn = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
-      const url = String(input);
-      if (url.endsWith("/address/addr/txs")) return json(page1);
-      if (url.endsWith("/address/addr/txs/chain/c25")) return json(page2);
-      const txid = /\/tx\/(c\w+)\/hex$/.exec(url)?.[1];
-      if (txid) return new Response(`hex-${txid}`);
-      throw new Error(`unexpected ${url}`);
-    });
-
-    const history = await new BitcoinEsplora(
-      "http://esplora.test",
-      fetchFn,
-    ).addressHistory("addr");
-
-    expect(history.pending).toEqual(["m1", "m2"]);
-    expect(history.confirmed).toHaveLength(26);
-    expect(history.confirmed[0]).toEqual({ hex: "hex-c1", height: 101 });
-    expect(history.confirmed[25]).toEqual({ hex: "hex-c26", height: 126 });
-  });
-
-  it("addressHistory fails when the indexer lists a confirmed transaction it does not serve", async () => {
-    const fetchFn = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
-      const url = String(input);
-      if (url.endsWith("/address/addr/txs"))
-        return json([
-          { txid: "a", status: { confirmed: true, block_height: 101 } },
-        ]);
-      if (url.endsWith("/tx/a/hex")) return new Response("", { status: 404 });
-      throw new Error(`unexpected ${url}`);
-    });
-
-    await expect(
-      new BitcoinEsplora("http://esplora.test", fetchFn).addressHistory("addr"),
-    ).rejects.toThrow("confirmed transaction a listed but not served");
-  });
-
-  it("outspend fetches the spending transaction and reads an unspent or unserved one as none", async () => {
-    const fetchFn = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
-      const url = String(input);
-      if (url.endsWith("/tx/a/outspend/0"))
-        return json({
-          spent: true,
-          txid: "s",
-          status: { confirmed: true, block_height: 7 },
-        });
-      if (url.endsWith("/tx/a/outspend/1"))
-        return json({ spent: true, txid: "m", status: { confirmed: false } });
-      if (url.endsWith("/tx/a/outspend/2")) return json({ spent: false });
-      if (url.endsWith("/tx/a/outspend/3"))
-        return json({ spent: true, txid: "gone" });
-      if (url.endsWith("/tx/s/hex")) return new Response("hex-s");
-      if (url.endsWith("/tx/m/hex")) return new Response("hex-m");
-      if (url.endsWith("/tx/gone/hex"))
-        return new Response("", { status: 404 });
-      throw new Error(`unexpected ${url}`);
-    });
-    const esplora = new BitcoinEsplora("http://esplora.test", fetchFn);
-
-    expect(await esplora.outspend("a", 0)).toEqual({ hex: "hex-s", height: 7 });
-    expect(await esplora.outspend("a", 1)).toEqual({
-      hex: "hex-m",
-      height: null,
-    });
-    expect(await esplora.outspend("a", 2)).toBeUndefined();
-    expect(await esplora.outspend("a", 3)).toBeUndefined();
-  });
-
-  it("addressHistory keeps only confirmed bodies, and outspend reuses them", async () => {
-    let listed: ListedTx[] = [
-      { txid: "a", status: { confirmed: true, block_height: 101 } },
-    ];
-    const fetchFn = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
-      const url = String(input);
-      if (url.endsWith("/address/addr/txs")) return json(listed);
-      if (url.endsWith("/tx/a/outspend/0"))
-        return json({
-          spent: true,
-          txid: "b",
-          status: { confirmed: true, block_height: 102 },
-        });
-      const txid = /\/tx\/(\w+)\/hex$/.exec(url)?.[1];
-      if (txid) return new Response(`hex-${txid}`);
-      throw new Error(`unexpected ${url}`);
-    });
-    const esplora = new BitcoinEsplora("http://esplora.test", fetchFn);
-    await esplora.addressHistory("addr");
-    listed = [
-      { txid: "c", status: { confirmed: false } },
-      { txid: "b", status: { confirmed: true, block_height: 102 } },
-      ...listed,
-    ];
-
-    const history = await esplora.addressHistory("addr");
-    const spend = await esplora.outspend("a", 0);
-    await esplora.addressHistory("addr");
-
-    const bodies = fetchFn.mock.calls
-      .map(([input]) => String(input))
-      .filter((url) => url.endsWith("/hex"));
-    expect(bodies).toEqual([
-      "http://esplora.test/tx/a/hex",
-      "http://esplora.test/tx/b/hex",
-    ]);
-    expect(history.confirmed.map((tx) => tx.hex)).toEqual(["hex-b", "hex-a"]);
-    expect(history.pending).toEqual(["c"]);
-    expect(spend).toEqual({ hex: "hex-b", height: 102 });
+  it("throws for a client without a wallet", () => {
+    expect(
+      () => new WebSocketSignals(new AnySwapClient("http://server.test")),
+    ).toThrow();
   });
 });
 
@@ -241,20 +166,17 @@ describe("Driver", () => {
   };
   const driver = (server: Partial<ServerClient>) =>
     new Driver(
-      new SwapContext(
-        Wallet.fromMnemonic(generateMnemonic(12), SwapNetwork.Regtest),
-      ),
+      new SwapContext(wallet),
       server as ServerClient,
       new MemoryStore(),
-    ).withChain(Chain.Bitcoin, chain);
+    ).withChain("bitcoin", chain);
   const answering = (status: number) =>
     driver({
       getInfo: async () => {
         throw Object.assign(new Error("no"), { status });
       },
     });
-  const quote = (d: Driver) =>
-    d.quote("lightning", { chain: Chain.Bitcoin }, { receive: 1n });
+  const quote = (d: Driver) => d.quote(null, "bitcoin", { receive: 1n });
 
   it("get resolves undefined for a swap the store lacks", async () => {
     const swap = await driver({}).get("11111111-1111-4111-8111-111111111111");
@@ -271,21 +193,28 @@ describe("Driver", () => {
     } finally {
       vi.unstubAllGlobals();
     }
-    expect(error).toBeInstanceOf(DriverError);
+    expect(isDriverError(error)).toBe(true);
     expect(error).toMatchObject({ code: "Invalid", retryable: false });
   });
 
-  it("throws DriverError instances that are Errors", async () => {
+  it("throws DriverErrors that are Errors", async () => {
     const error = await driver({})
       .get("nope")
       .catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(DriverError);
+    expect(isDriverError(error)).toBe(true);
     expect(error).toBeInstanceOf(Error);
     expect(error).toMatchObject({
+      name: "DriverError",
       code: "Invalid",
       retryable: false,
       httpStatus: undefined,
     });
+  });
+
+  it("tells a DriverError from any other throw", () => {
+    expect(isDriverError(new Error("no"))).toBe(false);
+    expect(isDriverError("DriverError")).toBe(false);
+    expect(isDriverError(undefined)).toBe(false);
   });
 
   it("reads a thrown status as the server's answer and any other throw as transport", async () => {
@@ -328,9 +257,61 @@ describe("Driver", () => {
 
   it("takes a config and per-chain overrides", () => {
     const configured = driver({})
-      .withConfig({ pollInterval: 5, feeRateCacheTtl: 0, refundTimeout: 60 })
-      .withChain(Chain.Bitcoin, chain, { minConfs: 1, blockTime: 1 });
+      .withConfig({ pollInterval: 5, feeRateCacheTtl: 0 })
+      .withChain("liquid", chain, { minConfs: 1, blockTime: 1 });
     expect(configured.state).toBe("Idle");
+  });
+
+  it("reads each chain knob by its camelCase name", () => {
+    const refused = (config: ChainConfig) => {
+      try {
+        driver({}).withChain("bitcoin", chain, config);
+      } catch (e) {
+        return e;
+      }
+    };
+    expect(refused({ minConfs: 0 })).toMatchObject({ code: "Invalid" });
+    expect(refused({ maxFeeRate: 0 })).toMatchObject({ code: "Invalid" });
+  });
+
+  it("loads a record saved with snake_case keys and gives it camelCase", async () => {
+    const swapId = "11111111-1111-4111-8111-111111111111";
+    const end = { server_pubkey: null, server_blinding_pubkey: null };
+    const saved = {
+      version: 1,
+      swap_id: swapId,
+      payment_hash: Array(32).fill(0),
+      source: { ...end, invoice: "lnbcrt1" },
+      dest: { ...end, chain: "bitcoin", destination: "bcrt1q" },
+      send_amount: "1000",
+      receive_amount: "900",
+      base_fee: "60",
+      service_fee: "40",
+      started_at: 0,
+      status: { status: "Funding", expires_at: 10, cancel_sent: false },
+      funds: [],
+      preimage: null,
+      sent: { cancel: false, refund_key: false, preimage: false },
+    };
+    const store: SwapStore = {
+      save: async () => {},
+      load: async () => saved as unknown as SwapRecord,
+      list: async () => [swapId],
+    };
+    const loaded = new Driver(
+      new SwapContext(wallet),
+      {} as ServerClient,
+      store,
+    ).withChain("bitcoin", chain);
+
+    const record = await (await loaded.get(swapId))?.record();
+    expect(record).toMatchObject({
+      swapId,
+      sendAmount: "1000",
+      dest: { chain: "bitcoin", serverPubkey: null },
+      status: { status: "Funding", expiresAt: 10, cancelSent: false },
+      sent: { refundKey: false },
+    });
   });
 
   it("stops for good, before or after run", async () => {
@@ -346,5 +327,13 @@ describe("Driver", () => {
     expect(running.state).toBe("Stopped");
     running.run();
     expect(running.state).toBe("Stopped");
+  });
+
+  it("ends a for await over its updates once stopped", async () => {
+    const stopped = driver({});
+    stopped.stop();
+    const seen = [];
+    for await (const swap of stopped.subscribe()) seen.push(swap);
+    expect(seen).toEqual([]);
   });
 });

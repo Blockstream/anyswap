@@ -18,9 +18,12 @@ driver = [
     "dep:async-trait",
     "dep:tokio",
     "dep:js-sys",
-    "dep:wasm-bindgen",
     "dep:wasm-bindgen-futures",
 ]
+# The TypeScript declarations of the types the wasm bindings hand over.
+tsify = ["dep:tsify", "dep:wasm-bindgen", "anyswap-core/tsify"]
+# The Kotlin and Swift declarations of the types the UniFFI bindings hand over.
+uniffi = ["dep:uniffi", "anyswap-core/uniffi"]
 
 [dependencies]
 anyswap-core = { workspace = true }
@@ -41,7 +44,12 @@ thiserror = { workspace = true }
 # `tokio::time` fails to compile for wasm32 instead of panicking there.
 tokio = { version = "1", default-features = false, features = ["macros", "sync"], optional = true }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"], optional = true }
+tsify = { workspace = true, optional = true }
+uniffi = { workspace = true, optional = true }
 uuid = { workspace = true }
+# The tsify derive names `wasm_bindgen` from the crate it derives in, on any
+# target; the driver's own use is the wasm32 entry below.
+wasm-bindgen = { version = "0.2", optional = true }
 zeroize = { workspace = true }
 anyhow = "1.0.104"
 
@@ -50,10 +58,11 @@ tokio = { version = "1", default-features = false, features = ["rt", "time"], op
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { version = "0.3", optional = true }
-wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen = "0.2"
 wasm-bindgen-futures = { version = "0.4", optional = true }
 
 [dev-dependencies]
+jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_crypto"] }
 lightning-invoice = { workspace = true }
 proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
@@ -64,6 +73,10 @@ required-features = ["driver", "ws", "esplora"]
 
 [[example]]
 name = "advance"
+required-features = ["driver", "ws", "esplora"]
+
+[[example]]
+name = "integrator"
 required-features = ["driver", "ws", "esplora"]
 
 [[test]]

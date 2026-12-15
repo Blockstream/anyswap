@@ -1,7 +1,9 @@
-//! What the driver hands the page by value: what a restore found and where
-//! `run` is.
+//! What the driver hands the page by value: what a restore found, where
+//! `run` is and how a cancel went.
 
-use anyswap_sdk::driver::{RestoreReport as SdkRestoreReport, RunState as SdkRunState};
+use anyswap_sdk::driver::{
+    Cancellation as SdkCancellation, RestoreReport as SdkRestoreReport, RunState as SdkRunState,
+};
 use wasm_bindgen::prelude::*;
 
 use super::error::DriverError;
@@ -40,7 +42,7 @@ impl RestoreReport {
             .iter()
             .map(|(swap_id, error)| RestoreFailure {
                 swap_id: swap_id.to_string(),
-                error: DriverError::from(error),
+                error: DriverError::from(error).into(),
             })
             .collect()
     }
@@ -51,8 +53,15 @@ impl RestoreReport {
 pub struct RestoreFailure {
     #[wasm_bindgen(readonly, js_name = swapId)]
     pub swap_id: String,
-    #[wasm_bindgen(readonly)]
-    pub error: DriverError,
+    error: JsValue,
+}
+
+#[wasm_bindgen]
+impl RestoreFailure {
+    #[wasm_bindgen(getter, unchecked_return_type = "DriverError")]
+    pub fn error(&self) -> JsValue {
+        self.error.clone()
+    }
 }
 
 /// Where `run` is. `Stopped` is final.
@@ -72,6 +81,25 @@ impl From<SdkRunState> for RunState {
             SdkRunState::Running => Self::Running,
             SdkRunState::Stopping => Self::Stopping,
             SdkRunState::Stopped => Self::Stopped,
+        }
+    }
+}
+
+/// The answer to `cancel`: `Requested` means the swap is canceled or closes
+/// when the server confirms it, and `TooLate` means the payment landed first
+/// and the swap continues.
+#[wasm_bindgen]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Cancellation {
+    Requested = "Requested",
+    TooLate = "TooLate",
+}
+
+impl From<SdkCancellation> for Cancellation {
+    fn from(outcome: SdkCancellation) -> Self {
+        match outcome {
+            SdkCancellation::Requested => Self::Requested,
+            SdkCancellation::TooLate => Self::TooLate,
         }
     }
 }

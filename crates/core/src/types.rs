@@ -24,6 +24,8 @@ pub const NATIVE_ASSET: &str = "native";
     strum::VariantNames,
 )]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum SwapType {
     SwapIn,
     SwapOut,
@@ -45,8 +47,10 @@ pub enum SwapType {
     strum::EnumString,
 )]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum SwapNetwork {
     Mainnet,
     Testnet,
@@ -119,8 +123,10 @@ impl From<bitcoin::Network> for SwapNetwork {
     strum::EnumString,
 )]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Chain {
     Bitcoin,
     Liquid,
@@ -128,6 +134,8 @@ pub enum Chain {
 
 /// Chain-neutral reference to a transaction output.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Outpoint {
     pub txid: String,
     pub vout: u32,
@@ -187,6 +195,7 @@ pub enum ErrorType {
     strum::IntoStaticStr,
     strum::EnumString,
     strum::VariantNames,
+    strum::EnumIter,
 )]
 pub enum SwapInStatus {
     /// Watching the swap address for the opening tx and its confirmations.
@@ -214,6 +223,7 @@ pub enum SwapInStatus {
     strum::IntoStaticStr,
     strum::EnumString,
     strum::VariantNames,
+    strum::EnumIter,
 )]
 pub enum SwapOutStatus {
     /// Awaiting the user to pay the held claim invoice.

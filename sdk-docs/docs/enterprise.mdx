@@ -1,0 +1,450 @@
+---
+title: Enterprise
+---
+
+# Enterprise
+
+An integrator is a business whose users swap through AnySwap, such as a
+wallet or an exchange. Its swaps are attributed to it: they can be priced on
+its own terms, its server reads them, and AnySwap posts their statuses to it.
+You build two sides:
+
+| Side | Runs on | Does |
+|---|---|---|
+| [your app](#your-app) | the user's device, with the driver | asks your server for terms and a JWT, then creates the swap |
+| [your server](#your-server) | your backend | gives terms, signs JWTs, reads your swaps and receives webhooks |
+
+A swap is attributed only with a JWT your server signed, so no app can claim
+your ID without your server's consent.
+
+## Setup
+
+AnySwap gives you an ID, such as `acme`, and a [policy](#your-policy) for
+your swaps. It needs the public key your server signs JWTs with, under a `kid`
+you name it by, and the url for [webhooks](#webhooks) if you want them.
+
+The key is a P-256 key, since JWTs are signed with ES256. Generate one, keep
+the private key on your server, and send AnySwap the public key's `x` and `y`,
+its coordinates in base64url:
+
+<Code>
+<Rust>
+
+```rust
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use p256::{
+    SecretKey,
+    elliptic_curve::{Generate, sec1::ToSec1Point},
+    pkcs8::{EncodePrivateKey, LineEnding},
+};
+
+let secret = SecretKey::generate();
+// Your server signs with this; it never leaves it.
+let pem = secret.to_pkcs8_pem(LineEnding::LF)?;
+// These go to AnySwap.
+let point = secret.public_key().to_sec1_point(false);
+let x = URL_SAFE_NO_PAD.encode(point.x().expect("not the identity"));
+let y = URL_SAFE_NO_PAD.encode(point.y().expect("not the identity"));
+```
+
+</Rust>
+<Ts>
+
+```ts
+import { exportJWK, exportPKCS8, generateKeyPair } from "jose";
+
+const { publicKey, privateKey } = await generateKeyPair("ES256", {
+  extractable: true,
+});
+// Your server signs with this; it never leaves it.
+const pem = await exportPKCS8(privateKey);
+// `x` and `y` go to AnySwap.
+const { x, y } = await exportJWK(publicKey);
+```
+
+</Ts>
+</Code>
+
+To rotate, send a new key with a new `kid`, and sign with it once AnySwap
+has it on file. The old key is removed after its last JWT has expired.
+
+## Your app
+
+The driver asks your server for two things through `Integrator`:
+
+| `Integrator` method | Called | Returns |
+|---|---|---|
+| <Id rust="terms" ts="getTerms" /> | by each quote | the user's [terms](#terms) for the swap's direction |
+| <Id rust="jwt" ts="getJwt" /> | right before each create | a [swap JWT](#swap-jwts) for the swap |
+
+```mermaid
+sequenceDiagram
+    participant App as Your app (driver)
+    participant Server as Your server
+    participant AnySwap
+    App->>Server: terms for source and dest
+    Server-->>App: IntegratorTerms
+    Note over App: quote prices on the terms
+    App->>Server: JWT for the SwapClaim
+    Note over Server: checks the user, price and amount
+    Server-->>App: swap JWT
+    App->>AnySwap: POST /v1/swap with the JWT
+    AnySwap-->>App: swap created, attributed to you
+```
+
+Implement `Integrator` over your own API, and send each call with whatever
+proves the user to your server, such as your own session token:
+
+<Code>
+<Rust>
+
+```rust
+#[async_trait]
+impl Integrator for Acme {
+    async fn terms(
+        &self,
+        source: Option<Chain>,
+        dest: Option<Chain>,
+    ) -> Result<IntegratorTerms, IntegratorError> {
+        // Ask your server for this user's terms, `source` to `dest`.
+    }
+
+    async fn jwt(
+        &self,
+        swap: &SwapClaim,
+    ) -> Result<String, IntegratorError> {
+        // Send your server `swap` as JSON, and return its JWT.
+    }
+}
+
+let driver =
+    Driver::new(ctx, client, store).with_integrator("acme", acme);
+```
+
+</Rust>
+<Ts>
+
+```ts
+const acme: Integrator = {
+  async getTerms(source, dest) {
+    // Ask your server for this user's terms, `source` to `dest`.
+  },
+  async getJwt(swap) {
+    // Send your server `swap` as JSON, and return its JWT.
+  },
+};
+
+const driver = new Driver(ctx, client, store)
+  .withIntegrator("acme", acme);
+```
+
+</Ts>
+</Code>
+
+:::note[Kotlin and Swift]
+
+`getJwt` gets the `SwapClaim` as a record, not as the JSON the JWT needs.
+Send your server `swapClaimToJson(swap)`; a record encoded any other way,
+such as with camelCase names, refuses the JWT.
+
+:::
+
+`quote` uses the terms in place of `/v1/info`'s. A price above the public one
+is never used. A quote carries the price it used in
+<Id rust="service_ppm" ts="servicePpm" />, and so does the swap's
+`SwapClaim`.
+
+| Case | Result |
+|---|---|
+| asking for a JWT or terms fails | the create or the quote fails with [`Integrator`](errors.mdx#failed-calls) |
+| AnySwap refuses the JWT | the create fails with [`InvalidIntegratorJwt`](errors.mdx#failed-calls) |
+
+A swap keeps the attribution it was created with.
+
+## Your server
+
+Your server answers your app's two calls, and calls AnySwap itself. It signs
+two kinds of JWT, the same way:
+
+| | Swap JWT | API JWT |
+|---|---|---|
+| sent by | your app, with a create | your server, in `Authorization: Bearer` |
+| `aud` | `anyswap` | `anyswap/integrator` |
+| `swap` | the app's `SwapClaim`, unchanged | none |
+| `iss` | your ID | your ID |
+| `exp` | a few minutes ahead, in unix seconds | the same |
+| header `kid` | your key's `kid` | the same |
+
+AnySwap allows no leeway past `exp`, so keep your clock in sync. Other claims,
+such as `iat` or `jti`, are ignored.
+
+<Code>
+<Rust>
+
+```rust
+use anyswap_sdk::api::SwapClaim;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, errors::Result};
+use serde_json::{Value, json};
+
+const ID: &str = "acme";
+const KID: &str = "acme-2026-11";
+const SWAP_AUDIENCE: &str = "anyswap";
+const API_AUDIENCE: &str = "anyswap/integrator";
+
+/// A swap JWT, which your app sends to create `swap`.
+fn swap_jwt(key: &EncodingKey, swap: &SwapClaim) -> Result<String> {
+    sign(key, json!({ "aud": SWAP_AUDIENCE, "swap": swap }))
+}
+
+/// An API JWT, for your server's own calls to AnySwap.
+fn api_jwt(key: &EncodingKey) -> Result<String> {
+    sign(key, json!({ "aud": API_AUDIENCE }))
+}
+
+/// Signs `claims` with `iss` and an `exp` 5 minutes ahead.
+fn sign(key: &EncodingKey, mut claims: Value) -> Result<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after 1970")
+        .as_secs();
+    claims["iss"] = json!(ID);
+    claims["exp"] = json!(now + 300);
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some(KID.into());
+    jsonwebtoken::encode(&header, &claims, key)
+}
+
+let key = EncodingKey::from_ec_pem(pem.as_bytes())?;
+```
+
+</Rust>
+<Ts>
+
+```ts
+import type { SwapClaim } from "@blockstream/anyswap-sdk";
+import { type JWTPayload, SignJWT, importPKCS8 } from "jose";
+
+const ID = "acme";
+const KID = "acme-2026-11";
+const SWAP_AUDIENCE = "anyswap";
+const API_AUDIENCE = "anyswap/integrator";
+const key = await importPKCS8(pem, "ES256");
+
+/** A swap JWT, which your app sends to create `swap`. */
+const swapJwt = (swap: SwapClaim) =>
+  sign({ aud: SWAP_AUDIENCE, swap });
+
+/** An API JWT, for your server's own calls to AnySwap. */
+const apiJwt = () => sign({ aud: API_AUDIENCE });
+
+/** Signs `claims` with `iss` and an `exp` 5 minutes ahead. */
+function sign(claims: JWTPayload) {
+  return new SignJWT(claims)
+    .setProtectedHeader({ alg: "ES256", kid: KID })
+    .setIssuer(ID)
+    .setExpirationTime("5m")
+    .sign(key);
+}
+```
+
+</Ts>
+</Code>
+
+A refused API JWT is a `403`, and a refused swap JWT fails the create with
+[`InvalidIntegratorJwt`](errors.mdx#failed-calls). A JWT of an unknown or
+suspended integrator is refused saying so. One whose signature fails, or that
+names an unknown key, is refused without saying why; ask AnySwap for the
+reason.
+
+### Your policy
+
+`GET /v1/integrator`, with an API JWT, returns your policy:
+
+```json
+{
+  "min_service_ppm": 1000,
+  "min_amount": "10000",
+  "max_amount": "5000000",
+  "max_locked_swaps": 50
+}
+```
+
+| Field | A create is refused when |
+|---|---|
+| `min_service_ppm` | its JWT's `service_ppm` is below this, or above the public price |
+| `min_amount`, `max_amount` | its JWT's `receive_amount` is outside this range, in sats |
+| `max_locked_swaps` | this many of your swaps already hold user money |
+
+AnySwap may change it at any time, so read it every minute or so. AnySwap can
+also suspend you, which refuses every JWT of yours, swap and API alike.
+
+### Terms
+
+Answer `terms` with the price and amount limits you give this user for a swap
+from `source` to `dest`, an end being Lightning when its chain is `null`. Your
+app reads the answer as `IntegratorTerms`, whose fields are snake_case in
+every SDK, as `SwapClaim`'s are, so one answer serves every app:
+
+```json
+{
+  "service_ppm": 1500,
+  "min_amount": "10000",
+  "max_amount": "5000000"
+}
+```
+
+| Field | Holds |
+|---|---|
+| `service_ppm` | the price, in ppm of `receive_amount` |
+| `min_amount`, `max_amount` | the `receive_amount` range, in sats, inclusive, as decimal strings |
+
+Keep them inside your [policy](#your-policy).
+
+### Swap JWTs
+
+Answer `jwt` with a swap JWT whose `swap` claim is the `SwapClaim` the app
+sent, unchanged:
+
+| `swap` field | Holds |
+|---|---|
+| `swap_id` | the swap's ID, which the user's wallet chose |
+| `user_id` | the user's wallet ID |
+| `receive_amount` | what the user receives, in sats, as a decimal string |
+| `source_chain`, `dest_chain` | `bitcoin` or `liquid`, `null` for Lightning |
+| `service_ppm` | the price the swap was quoted at |
+
+AnySwap checks the claim against the swap it creates, so a changed claim
+refuses the swap. A `swap_id` is used once, so a JWT creates at most one
+swap. Before signing, check what the app asks for:
+
+| Check | Because |
+|---|---|
+| the request comes from a signed-in user of yours | anyone else would get your price |
+| `service_ppm` is the price you gave this user, or the public one | the app could ask for a lower one |
+| `receive_amount` is within the limits you gave this user | the app could ask for others |
+
+Your swap list names each swap's `user_id`, the user's wallet ID, and a
+webhook only the swap's `id`; neither names your own user. Record the claim's
+`user_id` with your user, once, or each `swap_id`, to tell whose a swap is.
+
+### Your swaps
+
+`GET /v1/integrator/swaps` lists your swaps, newest first, with an API JWT in
+`Authorization: Bearer`:
+
+<Code>
+<Rust>
+
+```rust
+let jwt = api_jwt(&key)?;
+let page: Value = http
+    .get(format!("{server}/v1/integrator/swaps"))
+    .bearer_auth(jwt)
+    .query(&[
+        ("is_active", "false"),
+        ("limit", "100"),
+        ("offset", "0"),
+    ])
+    .send()
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+```
+
+</Rust>
+<Ts>
+
+```ts
+const jwt = await apiJwt();
+const query = new URLSearchParams({
+  is_active: "false",
+  limit: "100",
+  offset: "0",
+});
+const url = `${server}/v1/integrator/swaps?${query}`;
+const response = await fetch(url, {
+  headers: { authorization: `Bearer ${jwt}` },
+});
+const page = await response.json();
+```
+
+</Ts>
+</Code>
+
+| Parameter | Returns |
+|---|---|
+| `limit`, required | at most this many swaps, up to 100 |
+| `offset`, required | the swaps after the first this many |
+| `swap_id` | only this swap |
+| `user_id` | only this user's swaps |
+| `is_active` | `true`: only swaps in flight; `false`: only final ones |
+| `created_after` | only swaps created at or after this unix time, in seconds |
+
+Filters combine with AND. An unknown parameter is a `400`.
+
+The response holds `swaps` and `pagination`, whose `total` counts every swap
+that matched and `has_next` says whether another page follows. Each swap holds:
+
+| Field | Holds |
+|---|---|
+| `swap_id`, `user_id` | which swap, and whose |
+| `swap_type` | `SwapIn` or `SwapOut`, as the [overview](overview.mdx) says |
+| `status` | its [status](#statuses) |
+| `error_type` | why it was `Canceled`, such as `Timeout`; only on a canceled swap |
+| `receive_amount`, `send_amount` | what the user receives and pays, in sats, as decimal strings |
+| `base_fee`, `service_fee` | AnySwap's on-chain costs, and the price at `service_ppm`, in sats, as decimal strings |
+| `source_chain`, `source_asset`, `dest_chain`, `dest_asset` | each end; a Lightning end has none |
+| `created_at`, `transitioned_at` | unix seconds |
+| `protocol_version` | the version of the SDK your app created the swap with |
+
+#### Statuses
+
+The list and the [webhooks](#webhooks) give the server's statuses, not the
+driver's. Those marked final never change.
+
+| SwapIn status | Means |
+|---|---|
+| `AwaitOpeningTxConfirmation` | waiting for the user's deposit and its confirmations |
+| `PayInvoice` | the deposit confirmed, and AnySwap pays the user's invoice |
+| `AwaitClaimKeyRevealMessage` | the user is paid, and AnySwap is about to claim the deposit |
+| `AwaitClaimTxConfirmation` | AnySwap claimed the deposit, and waits for its claim to confirm |
+| `Claimed`, final | AnySwap's claim confirmed |
+| `Canceled`, final | the user was not paid; the app takes back any deposit |
+
+| SwapOut status | Means |
+|---|---|
+| `AwaitClaimInvoicePay` | waiting for the user to pay the hold invoice |
+| `OpeningTxBroadcast` | the payment is held, and AnySwap sends the on-chain payment |
+| `AwaitPreimageRevealed` | the on-chain payment is sent, and waits for the user to claim it |
+| `AwaitRefundTxConfirmation` | the user did not claim in time, and AnySwap takes the on-chain payment back |
+| `Claimed`, final | the user claimed, and AnySwap took the payment |
+| `Canceled`, final | the swap did not happen; any payment fails back |
+| `Refunded`, final | AnySwap took the on-chain payment back, and the payment failed back |
+
+### Webhooks
+
+When AnySwap has your webhook url, it posts every [status](#statuses) of your
+swaps to it, from the first:
+
+```json
+{
+  "event": "swap.update",
+  "data": { "id": "0f8e…", "status": "PayInvoice" }
+}
+```
+
+Return a `2xx` once you have stored the update, within 10 seconds. Anything
+else is retried for 20 minutes, then dropped, so a receiver down for longer
+misses those statuses. Return a `2xx` for an `event` you do not know, and
+ignore it.
+
+| Rule | So |
+|---|---|
+| deliveries may repeat | handle each `(id, status)` once |
+| deliveries may arrive out of order | go by the status, not the order of arrival |
+| a delivery is not signed | treat it as a hint, and read the swap from [your swaps](#your-swaps) with `swap_id` before acting on it |
+
+To authenticate deliveries, give AnySwap a url with basic credentials,
+such as `https://user:pass@hooks.acme.example/anyswap`; they arrive in an
+`Authorization: Basic` header. Keep the url HTTPS and unguessable.

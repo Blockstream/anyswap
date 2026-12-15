@@ -10,10 +10,20 @@ Documentation: <https://blockstream.github.io/anyswap/overview/?lang=ts>
 npm install @blockstream/anyswap-sdk
 ```
 
+## Server versions
+
+The driver works with a server of its own minor version or later, while the SDK
+is at or above the server's minimum version. An app keeps creating swaps after
+the server upgrades, until a release raises that minimum past its SDK. An
+earlier server fails the quote, and a server whose minimum is above the SDK
+fails the swap's creation, both with `UnsupportedVersion`. SDK 1.14 and earlier
+only work with a server of their own minor version. See
+[server versions](https://blockstream.github.io/anyswap/overview/?lang=ts#server-versions).
+
 ## Build from source
 
 The SDK runs on the wasm bindings in `crates/sdk-wasm`, so they are built
-first. This needs Node.js `24+`, Rust with the `wasm32-unknown-unknown`
+first. This needs Node.js `24.11+`, Rust with the `wasm32-unknown-unknown`
 target, `wasm-pack` and clang. From the repository root:
 
 ```bash

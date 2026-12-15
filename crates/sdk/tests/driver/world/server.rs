@@ -9,8 +9,7 @@ use anyswap_sdk::{
     api::{
         AssetPolicyResponse, CancelRequest, ChainPolicyResponse, CreateSwapRequest, ErrorCode,
         FeeEstimate, InfoResponse, LightningPolicyResponse, Pagination, Policy, RevealClaimRequest,
-        RevealPreimageRequest, SwapListQuery, SwapListResponse, SwapState, TimeoutResponse,
-        WebhookInfo,
+        RevealPreimageRequest, SwapListResponse, SwapState, TimeoutResponse,
     },
     auth::{AuthCore, AuthRequest},
     bitcoin::{
@@ -18,7 +17,7 @@ use anyswap_sdk::{
         hashes::{Hash as _, sha256},
         secp256k1::{Keypair, PublicKey, Secp256k1, SecretKey},
     },
-    client::ClientError,
+    client::{ClientError, SwapFilter},
     driver::{ChainConfig, Clock, ServerClient, Timestamp},
     invoice,
     script::BitcoinSwapScript,
@@ -35,9 +34,9 @@ use super::{
 };
 
 const BASE_FEE: u64 = 500;
-const SERVICE_PPM: u64 = 1_000;
-const MIN_AMOUNT: u64 = 5_000;
-const MAX_AMOUNT: u64 = 1_000_000;
+pub const SERVICE_PPM: u64 = 1_000;
+pub const MIN_AMOUNT: u64 = 5_000;
+pub const MAX_AMOUNT: u64 = 1_000_000;
 pub(super) const AWAIT_OPENING_TX: u64 = 7_200;
 const INVOICE_EXPIRY: u64 = 600;
 const NODE_KEY: [u8; 32] = [5; 32];
@@ -243,6 +242,11 @@ impl FakeServer {
         })
     }
 
+    /// How many swaps the server created.
+    pub fn swap_count(&self) -> usize {
+        self.state.lock().unwrap().swaps.len()
+    }
+
     fn swap<T>(&self, swap_id: Uuid, f: impl FnOnce(&mut Swap) -> T) -> T {
         let mut state = self.state.lock().unwrap();
         f(state
@@ -373,7 +377,11 @@ impl ServerClient for FakeServer {
         Ok(self.info())
     }
 
-    async fn create_swap(&self, req: &CreateSwapRequest) -> Result<(), ClientError> {
+    async fn create_swap(
+        &self,
+        req: &CreateSwapRequest,
+        _integrator_jwt: Option<&str>,
+    ) -> Result<(), ClientError> {
         self.reach().await?;
         let swap = self.create(req);
         let mut state = self.state.lock().unwrap();
@@ -388,21 +396,18 @@ impl ServerClient for FakeServer {
         Ok(swap.state(&state.behavior))
     }
 
-    async fn list_swaps(&self, query: &SwapListQuery) -> Result<SwapListResponse, ClientError> {
+    // Every swap here is the one wallet's of its world.
+    async fn list_swaps(&self, filter: &SwapFilter) -> Result<SwapListResponse, ClientError> {
         self.reach().await?;
         let state = self.state.lock().unwrap();
-        let mut swaps: Vec<_> = state
-            .swaps
-            .values()
-            .filter(|swap| swap.req.user_id == query.user_id)
-            .collect();
+        let mut swaps: Vec<_> = state.swaps.values().collect();
         swaps.sort_by_key(|swap| (swap.created_at, swap.req.swap_id));
         let total = swaps.len() as u32;
         let page: Vec<_> = swaps
             .into_iter()
-            .skip(query.offset as usize)
-            .take(query.limit as usize)
-            .map(|swap| match query.with_create_request {
+            .skip(filter.offset as usize)
+            .take(filter.limit as usize)
+            .map(|swap| match filter.with_create_request {
                 true => swap.state(&state.behavior),
                 false => swap.state(&state.behavior).without_create_request(),
             })
@@ -410,9 +415,9 @@ impl ServerClient for FakeServer {
         Ok(SwapListResponse {
             pagination: Pagination {
                 total,
-                limit: query.limit,
-                offset: query.offset,
-                has_next: query.offset + (page.len() as u32) < total,
+                limit: filter.limit,
+                offset: filter.offset,
+                has_next: filter.offset + (page.len() as u32) < total,
             },
             swaps: page,
         })
@@ -582,12 +587,14 @@ impl Swap {
             create_request_body: Some(self.body.clone()),
             create_request_timestamp: Some(self.timestamp),
             create_request_signature: Some(self.signature.clone()),
+            integrator_id: None,
+            user_id: None,
         }
     }
 }
 
 impl FakeServer {
-    fn info(&self) -> InfoResponse {
+    pub fn info(&self) -> InfoResponse {
         let asset = AssetPolicyResponse {
             asset_id: NATIVE_ASSET.into(),
             min_amount: MIN_AMOUNT,
@@ -628,7 +635,6 @@ impl FakeServer {
             )]),
             quote_id: Some(Uuid::from_u128(1)),
             quote_ttl: 600,
-            webhook: WebhookInfo::default(),
         }
     }
 }

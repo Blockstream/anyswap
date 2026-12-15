@@ -22,6 +22,8 @@ console_error_panic_hook = "0.1"
 # won't compile on wasm32. 0.3 also needs a cfg, set in the root .cargo/config.toml.
 # What the driver's JS bridge needs is wasm32-only too.
 [target.wasm32-unknown-unknown.dependencies]
+anyswap-sdk = { path = "../sdk", default-features = false, features = ["driver", "esplora", "tsify"] }
+tsify = { workspace = true }
 async-trait = { workspace = true }
 js-sys = "0.3"
 serde = { workspace = true }

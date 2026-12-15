@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{
@@ -11,16 +12,23 @@ use super::{
 pub struct ChainError(pub String);
 
 /// One transaction with its body.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "tsify", serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct HistoryTx {
     pub hex: String,
-    /// The confirming block, `None` while in the mempool.
+    /// The confirming block, unset while in the mempool.
+    #[serde(default)]
     pub height: Option<Height>,
 }
 
 /// The transactions paying or spending an address. The mempool's come as
 /// txids only: anyone can add to it for free, so its bodies are never read.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "tsify", serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct History {
     /// Every confirmed one, with its body.
     pub confirmed: Vec<HistoryTx>,

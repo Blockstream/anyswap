@@ -1,6 +1,6 @@
 {
   "name": "@blockstream/anyswap-sdk",
-  "version": "1.14.0",
+  "version": "1.15.0",
   "description": "AnySwap TypeScript SDK",
   "homepage": "https://blockstream.github.io/anyswap/",
   "repository": {
@@ -17,11 +17,6 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
-    },
-    "./esplora": {
-      "types": "./dist/esplora.d.ts",
-      "import": "./dist/esplora.js",
-      "require": "./dist/esplora.cjs"
     }
   },
   "imports": {
@@ -44,11 +39,10 @@
     "CHANGELOG.md"
   ],
   "scripts": {
-    "generate": "swagger-typescript-api generate --path ../api.yaml --no-client --just-types --responses -o ./src/generated -n api.ts",
     "docs:generate": "typedoc",
-    "build": "npm run generate && tsup",
+    "build": "tsup",
     "dev": "tsup --watch",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.examples.json",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.examples.json && tsc -p tsconfig.wasm.json",
     "example:swaps": "tsx examples/swaps.ts",
     "example:advance": "tsx examples/advance.ts",
     "fmt": "prettier --write 'src/**/*.ts' 'examples/**/*.ts'",
@@ -61,10 +55,8 @@
     "@blockstream/anyswap-wasm": "file:../crates/sdk-wasm/pkg"
   },
   "devDependencies": {
-    "@noble/secp256k1": "3.1.0",
     "@types/node": "^22.0.0",
     "prettier": "^3.8.1",
-    "swagger-typescript-api": "^13.6.10",
     "tsup": "^9.0.0",
     "tsx": "^4.21.0",
     "typedoc": "^0.28.19",

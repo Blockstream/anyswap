@@ -36,8 +36,8 @@ A SwapOut enters `Claiming` only with at least
 its CSV left: 252 blocks, about 42 hours, on Bitcoin by default.
 
 A status comes from the chain and from secrets the driver checked itself,
-never from the server's word. The server's own label is kept as
-`server_status`, for display.
+never from the server's word. The server's own label is kept for display as
+the record's <Id rust="server_status" ts="serverStatus" />.
 
 ## Who does what
 
@@ -70,6 +70,22 @@ npm install @blockstream/anyswap-sdk
 
 </Ts>
 </Code>
+
+## Server versions
+
+The driver works with a server of its own minor version or later. A server
+accepts SDKs from its minimum version up to its own, so an app keeps creating
+swaps after the server upgrades, until the server's minimum passes the app's
+SDK.
+
+| Server                                   | Fails             |
+| ---------------------------------------- | ----------------- |
+| On an earlier minor version than the SDK | the quote         |
+| With a minimum above the SDK             | creating the swap |
+
+Both fail with [`UnsupportedVersion`](errors.mdx#failed-calls): update the
+SDK, or use a server of its minor version or later. SDK 1.14 and earlier quote
+only on a server of their own minor version.
 
 ## Where to go next
 

@@ -30,3 +30,9 @@ pub mod utxo;
 pub mod wallet;
 #[cfg(feature = "ws")]
 pub mod ws;
+
+#[cfg(feature = "uniffi")]
+mod ffi;
+
+#[cfg(feature = "uniffi")]
+uniffi::setup_scaffolding!("anyswap_sdk");

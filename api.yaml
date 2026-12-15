@@ -19,6 +19,93 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/InfoResponse'
+  /v1/integrator:
+    get:
+      tags:
+      - integrator
+      operationId: integrator_policy
+      parameters:
+      - name: Authorization
+        in: header
+        description: '`Bearer` and a JWT the integrator signed with `aud` `anyswap/integrator`'
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The integrator's policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntegratorPolicyResponse'
+        '403':
+          description: The bearer JWT is missing, invalid or expired, or the integrator is suspended
+  /v1/integrator/swaps:
+    get:
+      tags:
+      - integrator
+      operationId: list_integrator_swaps
+      parameters:
+      - name: limit
+        in: query
+        description: Page size, at most 100. A larger one is rejected, not clamped.
+        required: true
+        schema:
+          type: integer
+          format: int32
+          maximum: 100
+          minimum: 0
+      - name: offset
+        in: query
+        required: true
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: swap_id
+        in: query
+        description: Keeps only this swap.
+        required: false
+        schema:
+          type: string
+          format: uuid
+      - name: user_id
+        in: query
+        description: Keeps only this user's swaps.
+        required: false
+        schema:
+          type: string
+      - name: is_active
+        in: query
+        description: '`true` keeps only active swaps, `false` only finished ones; omit for both.'
+        required: false
+        schema:
+          type: boolean
+      - name: created_after
+        in: query
+        description: Keeps swaps created at or after this unix timestamp, in seconds.
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: Authorization
+        in: header
+        description: '`Bearer` and a JWT the integrator signed with `aud` `anyswap/integrator`'
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The integrator's swaps, newest first
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntegratorSwapListResponse'
+        '400':
+          description: Unknown parameter, unknown value in a filter parameter, or a limit above the cap
+        '403':
+          description: The bearer JWT is missing, invalid or expired, or the integrator is suspended
   /v1/swap:
     get:
       tags:
@@ -27,6 +114,7 @@ paths:
       parameters:
       - name: user_id
         in: query
+        description: The signer's user ID, which the signature covers.
         required: true
         schema:
           type: string
@@ -134,6 +222,15 @@ paths:
       tags:
       - swaps
       operationId: create_swap
+      parameters:
+      - name: X-Anyswap-Integrator-Jwt
+        in: header
+        description: The JWT the integrator named by `integrator_id` signed for this swap and user. Sent exactly when `integrator_id` is.
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
       requestBody:
         content:
           application/json:
@@ -143,6 +240,8 @@ paths:
       responses:
         '200':
           description: Swap created; read state via GET /v1/swap/{id}
+        '400':
+          description: 'InvalidIntegratorJwt: the JWT is missing, invalid, expired, for another integrator or swap, or of a suspended integrator'
         '409':
           description: swap_id is already in use by another swap
   /v1/swap/{id}:
@@ -316,6 +415,14 @@ components:
       - receive_amount
       - send_amount
       properties:
+        claim_fee_rate:
+          type:
+          - number
+          - 'null'
+          format: double
+          description: |-
+            swap-out only: the claim's quoted rate in sat/vB. The server ignores it
+            and keeps it in the signed body, so a restore gets it back.
         claim_invoice:
           type:
           - string
@@ -339,6 +446,13 @@ components:
           - string
           - 'null'
           description: swap-out and swap-chain.
+        integrator_id:
+          type:
+          - string
+          - 'null'
+          description: |-
+            The ID Blockstream issued the integrator whose app creates the swap.
+            Sent exactly when the request carries that integrator's JWT for it.
         payment_hash:
           type:
           - string
@@ -389,11 +503,6 @@ components:
           - string
           - 'null'
           description: swap-in and swap-chain.
-        webhook:
-          oneOf:
-          - $ref: '#/components/schemas/WebhookRequest'
-            description: Optional webhook for swap status changes.
-          - type: 'null'
     ErrorCode:
       type: string
       description: |-
@@ -413,6 +522,8 @@ components:
       - Forbidden
       - PayloadTooLarge
       - InsufficientLiquidity
+      - UnsupportedVersion
+      - InvalidIntegratorJwt
     ErrorResponse:
       type: object
       description: The body of every `4xx`/`5xx` response.
@@ -467,8 +578,155 @@ components:
           format: int64
           description: Seconds a `quote_id` stays valid once issued.
           minimum: 0
-        webhook:
-          $ref: '#/components/schemas/WebhookInfo'
+    IntegratorPolicyResponse:
+      type: object
+      description: |-
+        `GET /v1/integrator`: the policy of the integrator whose API JWT asked.
+        The operator may change it at any time. A suspended integrator cannot ask.
+      required:
+      - min_service_ppm
+      - min_amount
+      - max_amount
+      - max_locked_swaps
+      properties:
+        max_amount:
+          type: string
+        max_locked_swaps:
+          type: integer
+          format: int32
+          description: Its swaps holding user money at which a new swap of its is refused.
+          minimum: 0
+        min_amount:
+          type: string
+          description: The smallest and largest `receive_amount` its JWTs may pin, in sats.
+        min_service_ppm:
+          type: integer
+          format: int64
+          description: The lowest price its JWTs may set, in ppm.
+          minimum: 0
+    IntegratorSwap:
+      type: object
+      description: |-
+        A swap as `GET /v1/integrator/swaps` returns it: what the integrator
+        settles on, never the user's keys, scripts, addresses, transactions,
+        invoice or payment hash.
+      required:
+      - protocol_version
+      - swap_id
+      - swap_type
+      - status
+      - receive_amount
+      - send_amount
+      - base_fee
+      - service_fee
+      - transitioned_at
+      - created_at
+      - user_id
+      properties:
+        base_fee:
+          type: string
+        created_at:
+          type: integer
+          format: int64
+          minimum: 0
+        dest_asset:
+          type:
+          - string
+          - 'null'
+        dest_chain:
+          oneOf:
+          - $ref: '#/components/schemas/Chain'
+          - type: 'null'
+        error_type:
+          type:
+          - string
+          - 'null'
+        protocol_version:
+          type: string
+        receive_amount:
+          type: string
+        send_amount:
+          type: string
+        service_fee:
+          type: string
+        source_asset:
+          type:
+          - string
+          - 'null'
+        source_chain:
+          oneOf:
+          - $ref: '#/components/schemas/Chain'
+          - type: 'null'
+        status:
+          type: string
+        swap_id:
+          type: string
+          format: uuid
+        swap_type:
+          $ref: '#/components/schemas/SwapType'
+        transitioned_at:
+          type: integer
+          format: int64
+          minimum: 0
+        user_id:
+          type: string
+          description: The user the integrator created the swap for.
+    IntegratorSwapListQuery:
+      type: object
+      description: |-
+        Filters for `GET /v1/integrator/swaps`, kept to the API JWT's integrator, with the paging of
+        `GET /v1/swap`. An unknown parameter is refused rather than ignored.
+      required:
+      - limit
+      - offset
+      properties:
+        created_after:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Keeps swaps created at or after this unix timestamp, in seconds.
+          minimum: 0
+        is_active:
+          type:
+          - boolean
+          - 'null'
+          description: '`true` keeps only active swaps, `false` only finished ones; omit for both.'
+        limit:
+          type: integer
+          format: int32
+          description: Page size, at most 100. A larger one is rejected, not clamped.
+          maximum: 100
+          minimum: 0
+        offset:
+          type: integer
+          format: int32
+          minimum: 0
+        swap_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Keeps only this swap.
+        user_id:
+          type:
+          - string
+          - 'null'
+          description: Keeps only this user's swaps.
+      additionalProperties: false
+    IntegratorSwapListResponse:
+      type: object
+      description: '`GET /v1/integrator/swaps`: a page of the integrator''s swaps, newest first.'
+      required:
+      - swaps
+      - pagination
+      properties:
+        pagination:
+          $ref: '#/components/schemas/Pagination'
+        swaps:
+          type: array
+          items:
+            $ref: '#/components/schemas/IntegratorSwap'
     LightningPolicyResponse:
       type: object
       required:
@@ -629,6 +887,7 @@ components:
           description: 'Keeps only swaps of this type: `SwapIn`, `SwapOut`, or `SwapChain`.'
         user_id:
           type: string
+          description: The signer's user ID, which the signature covers.
         with_create_request:
           type: boolean
           description: |-
@@ -875,34 +1134,3 @@ components:
             Maximum wait for the opening tx to appear at the swap address and
             confirm. The claim invoice expiry may end it sooner.
           minimum: 0
-    WebhookInfo:
-      type: object
-      required:
-      - enabled
-      - https_required
-      properties:
-        enabled:
-          type: boolean
-          description: Whether this node accepts webhook registrations.
-        https_required:
-          type: boolean
-          description: Whether a registered url must use https.
-    WebhookRequest:
-      type: object
-      description: Status webhook registration supplied with a swap.
-      required:
-      - url
-      properties:
-        hash_swap_id:
-          type: boolean
-          description: Send SHA256 of the swap id instead of the id itself.
-        statuses:
-          type:
-          - array
-          - 'null'
-          items:
-            type: string
-          description: Statuses to deliver. Omitted or empty delivers every status change.
-        url:
-          type: string
-      additionalProperties: false

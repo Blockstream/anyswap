@@ -1,3 +1,4 @@
+use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,29 @@ pub fn now() -> u64 {
 #[cfg(target_arch = "wasm32")]
 pub fn now() -> u64 {
     (js_sys::Date::now() / 1000.0) as u64
+}
+
+/// Waits `duration` on tokio's timer natively, and on wasm32 on the global
+/// `setTimeout`, so it works in a worker as well as a window.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn sleep(duration: Duration) {
+    tokio::time::sleep(duration).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = setTimeout)]
+    fn set_timeout(handler: &js_sys::Function, millis: i32);
+}
+
+/// Waits `duration` on tokio's timer natively, and on wasm32 on the global
+/// `setTimeout`, so it works in a worker as well as a window.
+#[cfg(target_arch = "wasm32")]
+pub async fn sleep(duration: Duration) {
+    let millis = duration.as_millis().min(i32::MAX as u128) as i32;
+    let promise = js_sys::Promise::new(&mut |resolve, _| set_timeout(&resolve, millis));
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 /// Generates a fresh keypair using the process-wide secp256k1 context.

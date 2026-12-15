@@ -1,0 +1,14 @@
+// The other configs skip declaration files, so a name the bindings'
+// declarations leave undeclared would pass as `any`; this one checks them.
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": ".",
+    "skipLibCheck": false,
+    "lib": ["ES2022", "ESNext.Disposable", "DOM"],
+    "types": []
+  },
+  "files": ["node_modules/@blockstream/anyswap-wasm/anyswap_wasm.d.ts"],
+  "include": []
+}

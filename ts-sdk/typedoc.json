@@ -1,15 +1,9 @@
 {
   "$schema": "https://typedoc.org/schema.json",
   "entryPoints": [
-    "src/api.ts",
-    "src/wallet.ts",
-    "src/context.ts",
-    "src/driver.ts",
-    "src/esplora.ts",
-    "src/utils.ts",
-    "src/types.ts"
+    "src/index.ts"
   ],
-  "entryPointStrategy": "expand",
+  "entryPointStrategy": "resolve",
   "tsconfig": "./tsconfig.json",
   "plugin": [
     "typedoc-plugin-markdown"

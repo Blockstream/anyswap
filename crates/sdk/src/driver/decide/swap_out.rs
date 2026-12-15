@@ -1,5 +1,7 @@
 //! SwapOut: the hold invoice, the opening it buys, and our claim of it.
 
+use anyswap_core::fee;
+
 use super::{Action, Decision, Message, Path, Spend, hold_invoice_deadline};
 use crate::{
     driver::{
@@ -8,6 +10,7 @@ use crate::{
         record::{CancelReason, Status, SwapRecord},
     },
     swap_script::{SpendPath, Terms},
+    types::Chain,
     utxo,
 };
 
@@ -36,7 +39,7 @@ pub(super) fn decide(
         Some(spend) if observed.confs(spend.height) >= chain_config.min_confs => {
             spent(opening, spend)
         }
-        _ if preimage_left => claiming(record, observed, chain_config, opening),
+        _ if preimage_left => claiming(record, terms, observed, chain_config, opening),
         _ => confirming(terms, observed, chain_config, opening),
     }
 }
@@ -116,6 +119,7 @@ fn confirming(
 /// The preimage may have left, so the opening must become ours.
 fn claiming(
     record: &SwapRecord,
+    terms: &Terms,
     observed: &Observed,
     chain_config: &ChainConfig,
     opening: &Output,
@@ -124,18 +128,57 @@ fn claiming(
         .spend
         .as_ref()
         .filter(|spend| spend.path != SpendPath::Csv);
+    // The swap's rate while at least `claim_margin` of the CSV is left, past
+    // that the estimate where it is higher, so the claim still confirms before
+    // the server can refund. A record without a rate follows the estimate.
+    let estimate = observed.fee_rate.min(chain_config.max_fee_rate);
+    let csv_left = terms.csv.saturating_sub(observed.confs(opening.height));
+    let rate = match record.claim_fee_rate {
+        Some(rate) if csv_left >= chain_config.claim_margin => rate.min(chain_config.max_fee_rate),
+        Some(rate) => rate.max(estimate).min(chain_config.max_fee_rate),
+        None => estimate,
+    };
+    // Only a claim of ours in the mempool, or none yet, follows a bump: the
+    // server's refund is outbid at `max_fee_rate` already, and a spend in a
+    // block is final.
+    let raisable = opening
+        .spend
+        .as_ref()
+        .is_none_or(|spend| spend.path != SpendPath::Csv && spend.height.is_none());
+    // A bump above `max_fee_rate` is refused, and no claim pays more than the
+    // opening affords, so the offer exceeds neither.
+    let offer = observed
+        .fee_rate
+        .min(chain_config.max_fee_rate)
+        .min(utxo::max_claim_fee_rate(
+            opening.utxo.chain(),
+            opening.value,
+        ));
+    // A bump outbids the claim the mempool holds after this pass: ours, or
+    // the one this pass sends at `rate` when that pays more.
+    let fee_rate = our_claim.and_then(|spend| spend.fee_rate);
+    let current = fee_rate.map_or(rate, |pending| pending.max(rate));
+    let spike =
+        raisable && offer >= replacement_rate(terms.chain, current) && !observed.fee_rate.is_nan();
     Decision {
         status: Status::Claiming {
             opening: opening.utxo.txid.clone(),
             claim: our_claim.map(|spend| spend.txid.clone()),
             confs: our_claim.map_or(0, |spend| observed.confs(spend.height)),
             fee: our_claim.and_then(|spend| spend.fee),
+            fee_rate,
+            fee_rate_spike: spike.then_some(offer),
         },
-        action: claim(record, observed, chain_config, opening),
+        action: claim(record, observed, chain_config, opening, rate),
     }
 }
 
-/// A claim of the opening at the current fee rate, never above what the
+/// The lowest rate that replaces a claim of the same size paying `current`.
+pub(crate) fn replacement_rate(chain: Chain, current: f64) -> f64 {
+    current + fee::min_bump_rate(chain)
+}
+
+/// A claim of the opening at `rate`, never above what the
 /// opening can pay: by keypath with the server's key, by preimage once the
 /// opening has `min_confs` and the preimage was tried or seen on chain. A
 /// spend still in the mempool is outbid, the server's refund at the fee
@@ -151,6 +194,7 @@ fn claim(
     observed: &Observed,
     chain_config: &ChainConfig,
     opening: &Output,
+    rate: f64,
 ) -> Option<Action> {
     let pending = opening.spend.as_ref();
     if pending.is_some_and(|spend| spend.height.is_some()) {
@@ -168,9 +212,7 @@ fn claim(
     let affordable = utxo::max_claim_fee_rate(opening.utxo.chain(), opening.value);
     let fee_rate = match pending.map(|spend| spend.path) {
         Some(SpendPath::Csv) => chain_config.max_fee_rate,
-        Some(SpendPath::Keypath | SpendPath::Preimage(_)) | None => {
-            observed.fee_rate.min(chain_config.max_fee_rate)
-        }
+        Some(SpendPath::Keypath | SpendPath::Preimage(_)) | None => rate,
     }
     .min(affordable);
     Some(Action::Spend(Spend::Claim {

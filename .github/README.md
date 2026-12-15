@@ -18,11 +18,17 @@ in `crates/sdk-wasm`, are published for the SDKs above. `api.yaml` describes
 the server API they speak. The docs site is built from
 [`sdk-docs`](https://github.com/Blockstream/anyswap/tree/main/sdk-docs).
 
+Kotlin and Swift bindings to the Rust driver, generated with
+[UniFFI](https://mozilla.github.io/uniffi-rs/), are
+[`anyswap-ffi`](https://crates.io/crates/anyswap-ffi), in
+[`crates/sdk-ffi`](https://github.com/Blockstream/anyswap/tree/main/crates/sdk-ffi).
+
 Each [release](https://github.com/Blockstream/anyswap/releases) lists what
-changed in both SDKs; their changelogs are
-[`crates/sdk/CHANGELOG.md`](https://github.com/Blockstream/anyswap/blob/main/crates/sdk/CHANGELOG.md)
+changed in the SDKs; their changelogs are
+[`crates/sdk/CHANGELOG.md`](https://github.com/Blockstream/anyswap/blob/main/crates/sdk/CHANGELOG.md),
+[`ts-sdk/CHANGELOG.md`](https://github.com/Blockstream/anyswap/blob/main/ts-sdk/CHANGELOG.md)
 and
-[`ts-sdk/CHANGELOG.md`](https://github.com/Blockstream/anyswap/blob/main/ts-sdk/CHANGELOG.md).
+[`crates/sdk-ffi/CHANGELOG.md`](https://github.com/Blockstream/anyswap/blob/main/crates/sdk-ffi/CHANGELOG.md).
 
 This repository is exported from Blockstream's internal repository at each
 release.

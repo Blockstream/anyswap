@@ -98,6 +98,14 @@ impl Tx {
     }
 
     #[cfg(feature = "driver")]
+    pub fn is_coinbase(&self) -> bool {
+        match self {
+            Self::Bitcoin(tx) => tx.is_coinbase(),
+            Self::Liquid(tx) => tx.is_coinbase(),
+        }
+    }
+
+    #[cfg(feature = "driver")]
     pub fn inputs(&self) -> Vec<Outpoint> {
         let outpoint = |txid: String, vout| Outpoint::new(txid, vout);
         match self {
@@ -129,6 +137,17 @@ impl Tx {
             }
             Self::Liquid(tx) => transaction::liquid::tx_fee(tx).ok(),
         }
+    }
+
+    /// The fee over the size it is charged on, in sat/vB: the vsize on
+    /// Bitcoin, the discounted vsize on Liquid. `None` as for [`Self::fee`].
+    #[cfg(feature = "driver")]
+    pub fn fee_rate(&self, value: impl Fn(&Outpoint) -> Option<u64>) -> Option<f64> {
+        let vsize = match self {
+            Self::Bitcoin(tx) => tx.vsize(),
+            Self::Liquid(tx) => tx.discount_vsize(),
+        };
+        Some(self.fee(value)? as f64 / vsize as f64)
     }
 }
 

@@ -1,16 +1,20 @@
 //! Esplora Bitcoin blockchain client for fetching on-chain data needed during
 //! swap execution.
-//!
-//! [`BitcoinEsplora`] derefs to the underlying [`AsyncClient`] for direct access
-//! to all esplora API methods.
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
-use bitcoin::{Address, Transaction, Txid};
-use esplora_client::r#async::AsyncClient;
+use bitcoin::{
+    Address, Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+    absolute::LockTime, consensus::encode, transaction::Version,
+};
+use reqwest::{Response, StatusCode};
+use serde::Deserialize;
 
 use super::{
-    DEFAULT_TIMEOUT, EsploraError, EsploraUtxo, MAX_RETRIES, Outspend, Tip, TxState, read, retrying,
+    ApiTxStatus, DEFAULT_TIMEOUT, EsploraError, EsploraUtxo, Http, Outspend, Tip, TxState,
 };
 use crate::{fee, types::Chain};
 
@@ -18,35 +22,46 @@ use crate::{fee, types::Chain};
 pub(crate) const HISTORY_PAGE: usize = 25;
 
 #[derive(Debug, Clone)]
-pub struct BitcoinEsplora(AsyncClient);
-
-impl std::ops::Deref for BitcoinEsplora {
-    type Target = AsyncClient;
-
-    fn deref(&self) -> &AsyncClient {
-        &self.0
-    }
+pub struct BitcoinEsplora {
+    http: Http,
+    base_url: String,
 }
 
 impl BitcoinEsplora {
     pub fn new(url: &str) -> Result<Self, EsploraError> {
-        Self::with_timeout(url, DEFAULT_TIMEOUT)
+        Ok(Self {
+            http: Http {
+                client: reqwest::Client::builder().build()?,
+                timeout: DEFAULT_TIMEOUT,
+            },
+            base_url: url.trim_end_matches('/').to_owned(),
+        })
     }
 
-    /// A client whose every try of a request fails once it goes unanswered for
-    /// `timeout`, counted in whole seconds.
-    pub fn with_timeout(url: &str, timeout: Duration) -> Result<Self, EsploraError> {
-        let client = esplora_client::Builder::new(url)
-            .timeout(timeout.as_secs())
-            .max_retries(MAX_RETRIES)
-            .build_async()?;
-        Ok(Self(client))
+    /// The same client, with every try of a request failing once it goes
+    /// unanswered for `timeout`.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.http.timeout = timeout;
+        self
+    }
+
+    /// A read of `path` under the base URL.
+    async fn get(&self, path: &str) -> Result<Response, reqwest::Error> {
+        self.http.read(&format!("{}{path}", self.base_url)).await
     }
 
     pub async fn get_fee_rate(&self, target: usize) -> Result<f64, EsploraError> {
-        let estimates = self.0.get_fee_estimates().await?;
-        let estimate = esplora_client::convert_fee_rate(target, estimates)
-            .map(f64::from)
+        let estimates: HashMap<u16, f64> = self
+            .get("/fee-estimates")
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let estimate = estimates
+            .into_iter()
+            .filter(|(blocks, _)| *blocks as usize <= target)
+            .max_by_key(|(blocks, _)| *blocks)
+            .map(|(_, rate)| rate)
             .ok_or(EsploraError::NoFeeEstimate(target))?;
 
         if !estimate.is_finite() || estimate < 0.0 {
@@ -57,44 +72,67 @@ impl BitcoinEsplora {
 
     /// Where the explorer has `txid`, or `None` if it does not know it.
     pub async fn get_tx_state(&self, txid: &Txid) -> Result<Option<TxState>, EsploraError> {
+        #[derive(Deserialize)]
+        struct ApiTxState {
+            status: ApiTxStatus,
+        }
+
         // `/tx/:txid/status` reports an unknown txid as unconfirmed; `/tx/:txid` 404s.
-        let Some(tx) = self.0.get_tx_info(txid).await? else {
+        let response = self.get(&format!("/tx/{txid}")).await?;
+        if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
-        };
-        Ok(Some(match tx.status.block_height {
-            Some(height) if tx.status.confirmed => TxState::Confirmed(height),
-            _ => TxState::Mempool,
+        }
+        let tx: ApiTxState = response.error_for_status()?.json().await?;
+        Ok(Some(match tx.status.confirmation_height() {
+            Some(height) => TxState::Confirmed(height),
+            None => TxState::Mempool,
         }))
     }
 
     pub async fn get_tx(&self, txid: &Txid) -> Result<Option<Transaction>, EsploraError> {
-        Ok(self.0.get_tx(txid).await?)
+        let response = self.get(&format!("/tx/{txid}/raw")).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let bytes = response.error_for_status()?.bytes().await?;
+        let tx = encode::deserialize(&bytes)
+            .map_err(|e| EsploraError::InvalidResponse(format!("transaction: {e}")))?;
+        Ok(Some(tx))
     }
 
     pub async fn broadcast(&self, tx: &Transaction) -> Result<Txid, EsploraError> {
-        let txid = tx.compute_txid();
-        retrying(
-            || self.0.broadcast(tx),
-            |result| {
-                matches!(
-                    result,
-                    Err(esplora_client::Error::HttpResponse { status: 429, .. })
-                )
-            },
-        )
-        .await?;
-        Ok(txid)
+        let url = format!("{}/tx", self.base_url);
+        self.http.post_tx(&url, encode::serialize_hex(tx)).await?;
+        Ok(tx.compute_txid())
     }
 
     pub async fn get_height(&self) -> Result<u32, EsploraError> {
-        Ok(self.0.get_height().await?)
+        let raw = self
+            .get("/blocks/tip/height")
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        raw.trim()
+            .parse()
+            .map_err(|e| EsploraError::InvalidResponse(format!("block height: {e}")))
     }
 
     pub async fn get_tip(&self) -> Result<Tip, EsploraError> {
-        let tip = self
-            .0
-            .get_block_infos(None)
+        #[derive(Deserialize)]
+        struct ApiBlock {
+            height: u32,
+            timestamp: u64,
+        }
+
+        // Esplora lists the newest block first.
+        let blocks: Vec<ApiBlock> = self
+            .get("/blocks")
             .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let tip = blocks
             .into_iter()
             .next()
             .ok_or_else(|| EsploraError::InvalidResponse("no blocks".to_owned()))?;
@@ -109,21 +147,32 @@ impl BitcoinEsplora {
         txid: &Txid,
         vout: u32,
     ) -> Result<Option<Outspend>, EsploraError> {
-        let Some(status) = self.0.get_output_status(txid, vout as u64).await? else {
+        #[derive(Deserialize)]
+        struct ApiOutspend {
+            spent: bool,
+            txid: Option<Txid>,
+            vin: Option<u32>,
+        }
+
+        let response = self.get(&format!("/tx/{txid}/outspend/{vout}")).await?;
+        if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
-        };
-        Ok(match (status.spent, status.txid, status.vin) {
-            (true, Some(txid), Some(vin)) => Some(Outspend {
-                txid,
-                vin: vin as u32,
-            }),
+        }
+        let outspend: ApiOutspend = response.error_for_status()?.json().await?;
+        Ok(match (outspend.spent, outspend.txid, outspend.vin) {
+            (true, Some(txid), Some(vin)) => Some(Outspend { txid, vin }),
             _ => None,
         })
     }
 
     pub async fn get_confirmation_height(&self, txid: &Txid) -> Result<Option<u32>, EsploraError> {
-        let status = self.0.get_tx_status(txid).await?;
-        Ok(status.block_height.filter(|_| status.confirmed))
+        let status: ApiTxStatus = self
+            .get(&format!("/tx/{txid}/status"))
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(status.confirmation_height())
     }
 
     /// The address's full current UTXO set (confirmed and mempool), each output
@@ -131,7 +180,19 @@ impl BitcoinEsplora {
     /// deposit can never be hidden behind unrelated transactions to the same
     /// address.
     pub async fn address_utxos(&self, address: &Address) -> Result<Vec<EsploraUtxo>, EsploraError> {
-        let utxos = self.0.get_address_utxos(address).await?;
+        #[derive(Deserialize)]
+        struct ApiUtxo {
+            txid: Txid,
+            vout: u32,
+            value: u64,
+        }
+
+        let utxos: Vec<ApiUtxo> = self
+            .get(&format!("/address/{address}/utxo"))
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
         // electrs indexes a block before it updates its mempool, and until then
         // lists a transaction the block confirmed from both.
         let mut seen = HashSet::new();
@@ -141,7 +202,7 @@ impl BitcoinEsplora {
             .map(|u| EsploraUtxo {
                 txid: u.txid,
                 vout: u.vout,
-                value: u.value,
+                value: Amount::from_sat(u.value),
             })
             .collect())
     }
@@ -152,47 +213,124 @@ impl BitcoinEsplora {
         &self,
         address: &Address,
     ) -> Result<Vec<(Transaction, Option<u32>)>, EsploraError> {
-        let mut txs = Vec::new();
-        let mut last_seen = None;
+        self.history(address, true).await
+    }
+
+    /// Every confirmed transaction touching `address`, newest first, paged to
+    /// the end. Its mempool is never asked.
+    pub async fn confirmed_txs(&self, address: &Address) -> Result<Vec<Transaction>, EsploraError> {
+        let txs = self.history(address, false).await?;
+        Ok(txs.into_iter().map(|(tx, _)| tx).collect())
+    }
+
+    /// Every transaction touching `address` with its confirmation height,
+    /// newest first: the mempool's when `mempool`, as many as the explorer
+    /// lists, then the chain's, paged to the end. Bodies come with the listing,
+    /// so each page is one request.
+    async fn history(
+        &self,
+        address: &Address,
+        mempool: bool,
+    ) -> Result<Vec<(Transaction, Option<u32>)>, EsploraError> {
+        let listing = format!("/address/{address}/txs");
+        // Not `/address/:address/txs`: mempool's electrs fills that page's 50
+        // with the mempool first, so a short confirmed count there is no end of
+        // history. The mempool is read before the chain, so a transaction
+        // confirming in between is listed by both, and kept as confirmed,
+        // rather than missed by both.
+        let mut pending: Vec<ApiTx> = if mempool {
+            self.get(&format!("{listing}/mempool"))
+                .await?
+                .error_for_status()?
+                .json()
+                .await?
+        } else {
+            Vec::new()
+        };
+        let mut chain: Vec<ApiTx> = Vec::new();
+        let mut last_seen: Option<Txid> = None;
         loop {
-            let page = self.0.get_address_txs(address, last_seen).await?;
+            let path = match last_seen {
+                Some(txid) => format!("{listing}/chain/{txid}"),
+                None => format!("{listing}/chain"),
+            };
+            let page: Vec<ApiTx> = self.get(&path).await?.error_for_status()?.json().await?;
             let confirmed = page.iter().filter(|tx| tx.status.confirmed).count();
             last_seen = page
                 .iter()
                 .rev()
                 .find(|tx| tx.status.confirmed)
                 .map(|tx| tx.txid);
-            txs.extend(page.iter().map(|tx| {
-                let height = tx.status.block_height.filter(|_| tx.status.confirmed);
-                (tx.to_tx(), height)
-            }));
+            chain.extend(page);
             if confirmed < HISTORY_PAGE {
-                return Ok(txs);
+                break;
             }
         }
+        let listed: HashSet<Txid> = chain.iter().map(|tx| tx.txid).collect();
+        pending.retain(|tx| !listed.contains(&tx.txid));
+        Ok(pending
+            .into_iter()
+            .chain(chain)
+            .map(|tx| {
+                let height = tx.status.confirmation_height();
+                (tx.into_tx(), height)
+            })
+            .collect())
     }
+}
 
-    /// Every confirmed transaction touching `address`, newest first, paged to
-    /// the end. Its mempool is never asked.
-    pub async fn confirmed_txs(&self, address: &Address) -> Result<Vec<Transaction>, EsploraError> {
-        let chain = format!("{}/address/{address}/txs/chain", self.0.url());
-        let mut txs = Vec::new();
-        let mut last_seen: Option<Txid> = None;
-        loop {
-            let url = match last_seen {
-                Some(txid) => format!("{chain}/{txid}"),
-                None => chain.clone(),
-            };
-            let page: Vec<esplora_client::Tx> = read(self.0.client(), &url)
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            last_seen = page.last().map(|tx| tx.txid);
-            txs.extend(page.iter().map(esplora_client::Tx::to_tx));
-            if page.len() < HISTORY_PAGE {
-                return Ok(txs);
-            }
+/// A transaction as an address history lists it, body included.
+#[derive(Deserialize)]
+struct ApiTx {
+    txid: Txid,
+    version: u32,
+    locktime: u32,
+    vin: Vec<ApiTxIn>,
+    vout: Vec<ApiTxOut>,
+    status: ApiTxStatus,
+}
+
+#[derive(Deserialize)]
+struct ApiTxIn {
+    txid: Txid,
+    vout: u32,
+    scriptsig: ScriptBuf,
+    #[serde(default)]
+    witness: Witness,
+    sequence: u32,
+}
+
+#[derive(Deserialize)]
+struct ApiTxOut {
+    value: u64,
+    scriptpubkey: ScriptBuf,
+}
+
+impl ApiTx {
+    fn into_tx(self) -> Transaction {
+        Transaction {
+            // Esplora writes the version unsigned, as Bitcoin Core does, and
+            // rust-bitcoin holds it signed; the cast keeps its four bytes.
+            version: Version(self.version as i32),
+            lock_time: LockTime::from_consensus(self.locktime),
+            input: self
+                .vin
+                .into_iter()
+                .map(|input| TxIn {
+                    previous_output: OutPoint::new(input.txid, input.vout),
+                    script_sig: input.scriptsig,
+                    sequence: Sequence(input.sequence),
+                    witness: input.witness,
+                })
+                .collect(),
+            output: self
+                .vout
+                .into_iter()
+                .map(|output| TxOut {
+                    value: Amount::from_sat(output.value),
+                    script_pubkey: output.scriptpubkey,
+                })
+                .collect(),
         }
     }
 }
@@ -201,7 +339,6 @@ impl BitcoinEsplora {
 mod tests {
     use std::str::FromStr;
 
-    use bitcoin::{absolute::LockTime, transaction::Version};
     use serde_json::json;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
@@ -262,6 +399,60 @@ mod tests {
             .map(|tx| tx.lock_time.to_consensus_u32())
             .collect();
         assert_eq!(locktimes, (0..=HISTORY_PAGE as u32).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn reads_a_listed_top_bit_version_transaction() {
+        let address = Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .assume_checked();
+        let mut listing = listed(0);
+        listing["version"] = json!(u32::MAX);
+        let server = serving(&format!("/address/{address}/txs/chain"), json!([listing])).await;
+
+        let txs = BitcoinEsplora::new(&server.uri())
+            .unwrap()
+            .confirmed_txs(&address)
+            .await
+            .unwrap();
+
+        let versions: Vec<Version> = txs.iter().map(|tx| tx.version).collect();
+        assert_eq!(versions, [Version(-1)]);
+    }
+
+    #[tokio::test]
+    async fn reads_the_mempool_apart_and_keeps_one_in_both_as_confirmed() {
+        let address = Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .assume_checked();
+        let unconfirmed = |i: u32| {
+            let mut listing = listed(i);
+            listing["status"] = json!({ "confirmed": false });
+            listing
+        };
+        let server = MockServer::start().await;
+        for (route, page) in [
+            ("mempool", json!([unconfirmed(1), unconfirmed(0)])),
+            ("chain", json!([listed(0)])),
+        ] {
+            Mock::given(path(format!("/address/{address}/txs/{route}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let txs = BitcoinEsplora::new(&server.uri())
+            .unwrap()
+            .address_txs(&address)
+            .await
+            .unwrap();
+
+        let heights: Vec<(u32, Option<u32>)> = txs
+            .iter()
+            .map(|(tx, height)| (tx.lock_time.to_consensus_u32(), *height))
+            .collect();
+        assert_eq!(heights, [(1, None), (0, Some(100))]);
     }
 
     #[tokio::test]

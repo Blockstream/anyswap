@@ -20,6 +20,16 @@ anyswap-sdk = { version = "1.*", features = ["esplora"] }
 | `driver`  | yes     | The swap driver                                               |
 | `esplora` | no      | `BitcoinEsplora` and `LiquidEsplora` as ready chain backends  |
 
+## Server versions
+
+The driver works with a server of its own minor version or later, while the SDK
+is at or above the server's minimum version. An app keeps creating swaps after
+the server upgrades, until a release raises that minimum past its SDK. An
+earlier server fails the quote, and a server whose minimum is above the SDK
+fails the swap's creation, both with `UnsupportedVersion`. SDK 1.14 and earlier
+only work with a server of their own minor version. See
+[server versions][versions].
+
 ## Where to go next
 
 1. [Quickstart][quickstart] for one swap, from setup to `Completed`.
@@ -36,8 +46,11 @@ A runnable end-to-end program lives at [`examples/swaps.rs`][example]: it
 drives any mix of SwapIns and SwapOuts on both chains against a server.
 [`examples/advance.rs`][advance] is the other shape: one swap
 driven by hand to its outcome over a store on disk, resumable after a
-restart.
+restart. [`examples/integrator.rs`][integrator] runs swaps as an integrator's
+backend that signs its own JWTs, and reads them back from the integrator
+API.
 
+[versions]: https://blockstream.github.io/anyswap/overview/?lang=rust#server-versions
 [quickstart]: https://blockstream.github.io/anyswap/quickstart/?lang=rust
 [swaps]: https://blockstream.github.io/anyswap/swaps/?lang=rust
 [recovery]: https://blockstream.github.io/anyswap/recovery/?lang=rust
@@ -46,3 +59,4 @@ restart.
 [api]: https://docs.rs/anyswap-sdk
 [example]: https://github.com/Blockstream/anyswap/blob/main/crates/sdk/examples/swaps.rs
 [advance]: https://github.com/Blockstream/anyswap/blob/main/crates/sdk/examples/advance.rs
+[integrator]: https://github.com/Blockstream/anyswap/blob/main/crates/sdk/examples/integrator.rs

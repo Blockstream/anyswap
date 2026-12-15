@@ -1,4 +1,7 @@
 target/
 crates/sdk-wasm/pkg/
+crates/sdk-ffi/kotlin/.gradle/
+crates/sdk-ffi/kotlin/.kotlin/
+crates/sdk-ffi/kotlin/build/
 .idea/
 .DS_Store

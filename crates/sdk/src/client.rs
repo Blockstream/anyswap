@@ -43,12 +43,15 @@
 //! the CSV timeout (`AwaitRefundTxConfirmation` then `Refunded`). There is no
 //! way to abort a swap-out once its opening tx is broadcast.
 
+use std::time::Duration;
+
 use anyswap_core::{
     api::{
-        CancelRequest, CreateSwapRequest, ErrorCode, InfoResponse, RevealClaimRequest,
-        RevealPreimageRequest, SwapListQuery, SwapListResponse, SwapState,
+        CancelRequest, CreateSwapRequest, ErrorCode, INTEGRATOR_JWT_HEADER, InfoResponse,
+        RevealClaimRequest, RevealPreimageRequest, SwapListQuery, SwapListResponse, SwapState,
     },
     auth::{AuthCore, AuthRequest, IDENTITY_PUBKEY_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER},
+    types::SwapType,
     utils::now,
 };
 use bitcoin::{
@@ -57,10 +60,11 @@ use bitcoin::{
 };
 use futures_util::StreamExt;
 use reqwest::{
-    Method,
+    Method, RequestBuilder,
     header::{CONTENT_TYPE, HeaderMap, HeaderValue},
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_with::{DisplayFromStr, serde_as};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -69,6 +73,10 @@ use crate::wallet::{Wallet, WalletError};
 /// The largest body read from the server. A full restore page, 100 swaps with
 /// their create requests, is under half a MiB.
 const MAX_RESPONSE_BYTES: usize = 4 << 20;
+
+/// How long a request may go unanswered, its body included, before it fails,
+/// for a client built with [`HttpClient::new`].
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Error)]
 pub enum ClientError {
@@ -127,18 +135,127 @@ impl ClientError {
     }
 }
 
+/// Which of this wallet's swaps a listing returns, newest first. The filters
+/// intersect and apply before `limit` and `offset`, so the page's `total`
+/// counts what they matched. A filter left out or empty keeps every swap.
+#[serde_as]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+// The wire carries `SwapListQuery`; this JSON form is what TypeScript passes.
+#[cfg_attr(feature = "tsify", serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct SwapFilter {
+    /// Page size, at most 100. Defaults to 20.
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+    /// How many matching swaps to skip.
+    #[serde(default)]
+    pub offset: u32,
+    /// `true` keeps only active swaps, `false` only finished ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_active: Option<bool>,
+    /// Keeps only swaps of this type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_type: Option<SwapType>,
+    /// Keeps swaps in any of these statuses, such as `Claimed` and `Refunded`.
+    #[serde(default)]
+    pub status: Vec<String>,
+    /// Keeps swaps canceled for any of these reasons, such as `Timeout`. Only
+    /// a canceled swap has one, so this drops every other swap.
+    #[serde(default)]
+    pub error_type: Vec<String>,
+    /// Keeps swaps created at or after this unix timestamp, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_after: Option<u64>,
+    /// Keeps swaps created at or before this unix timestamp, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_before: Option<u64>,
+    /// Keeps swaps whose `receive_amount` is at least this many sats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
+    pub min_amount: Option<u64>,
+    /// Keeps swaps whose `receive_amount` is at most this many sats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
+    pub max_amount: Option<u64>,
+    /// Keeps swaps where `swap_id`, `payment_hash`, `claim_invoice`,
+    /// `source_txid`, `dest_txid` or `user_claim_address` equals this value.
+    /// The match ignores case but is exact, not a prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+    /// `true` carries each swap's `create_request_*` fields, as a read of one
+    /// swap does.
+    #[serde(default)]
+    pub with_create_request: bool,
+}
+
+fn default_limit() -> u32 {
+    20
+}
+
+impl Default for SwapFilter {
+    fn default() -> Self {
+        Self {
+            limit: default_limit(),
+            offset: 0,
+            is_active: None,
+            swap_type: None,
+            status: Vec::new(),
+            error_type: Vec::new(),
+            created_after: None,
+            created_before: None,
+            min_amount: None,
+            max_amount: None,
+            search: None,
+            with_create_request: false,
+        }
+    }
+}
+
+impl SwapFilter {
+    /// The filter as `GET /v1/swap` takes it: for one user, each list joined
+    /// with commas.
+    fn query(&self, user_id: String) -> SwapListQuery {
+        let joined = |values: &[String]| (!values.is_empty()).then(|| values.join(","));
+        SwapListQuery {
+            user_id,
+            limit: self.limit,
+            offset: self.offset,
+            is_active: self.is_active,
+            swap_type: self.swap_type.map(|swap_type| swap_type.to_string()),
+            status: joined(&self.status),
+            error_type: joined(&self.error_type),
+            created_after: self.created_after,
+            created_before: self.created_before,
+            min_amount: self.min_amount,
+            max_amount: self.max_amount,
+            search: self.search.clone(),
+            with_create_request: self.with_create_request,
+        }
+    }
+}
+
+/// The id the server files a wallet's swaps under: the SHA-256 of its
+/// identity key.
+fn user_id(identity: &Keypair) -> String {
+    sha256::Hash::hash(&identity.public_key().serialize()).to_string()
+}
+
 /// HTTP client for the AnySwap server API. See the [module docs](self) for swap flows.
 #[derive(Clone)]
 pub struct HttpClient {
     http: reqwest::Client,
     base_url: String,
     identity: Option<Keypair>,
+    timeout: Duration,
 }
 
 impl HttpClient {
     /// A client for the server at `base_url`. It signs protected requests with
     /// `wallet`'s identity key; without a wallet, only the public endpoints
-    /// work.
+    /// work. A request fails once it goes unanswered for [`DEFAULT_TIMEOUT`].
     pub fn new(base_url: &str, wallet: Option<&Wallet>) -> Result<Self, WalletError> {
         let identity = wallet
             .map(Wallet::identity_privkey)
@@ -148,7 +265,23 @@ impl HttpClient {
             http: reqwest::Client::new(),
             base_url: base_url.trim_end_matches('/').to_string(),
             identity,
+            timeout: DEFAULT_TIMEOUT,
         })
+    }
+
+    /// The same client, with a request failing once it goes unanswered for
+    /// `timeout`, its body included.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// A request to `path` under the base URL. The timeout goes on every
+    /// request, since reqwest on wasm32 takes none on the client.
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.http
+            .request(method, format!("{}{path}", self.base_url))
+            .timeout(self.timeout)
     }
 
     fn identity(&self) -> Result<&Keypair, ClientError> {
@@ -159,8 +292,7 @@ impl HttpClient {
     pub fn subscribe_url(&self) -> Result<String, ClientError> {
         let keypair = self.identity()?;
         let pubkey = keypair.public_key();
-        let user_id = sha256::Hash::hash(&pubkey.serialize()).to_string();
-        let target = format!("/v1/subscribe/{user_id}");
+        let target = format!("/v1/subscribe/{}", user_id(keypair));
         // The server checks the timestamp against its own clock.
         #[allow(clippy::disallowed_methods)]
         let timestamp = now() as i64;
@@ -185,17 +317,18 @@ impl HttpClient {
     /// Fetches server info: protocol version, network, and per-chain policies
     /// (amount limits, confirmation requirements, swap_fee rates).
     pub async fn get_info(&self) -> Result<InfoResponse, ClientError> {
-        let resp = self
-            .http
-            .get(format!("{}/v1/info", self.base_url))
-            .send()
-            .await?;
+        let resp = self.request(Method::GET, "/v1/info").send().await?;
         json(check(resp).await?).await
     }
 
-    /// Initiates a swap. The server may cancel the swap right after creation;
-    /// the actual state is discovered via [`HttpClient::get_swap`].
-    pub async fn create_swap(&self, req: &CreateSwapRequest) -> Result<(), ClientError> {
+    /// Initiates a swap, with the integrator's JWT for it when the request
+    /// names an integrator. The server may cancel the swap right after
+    /// creation; the actual state is discovered via [`HttpClient::get_swap`].
+    pub async fn create_swap(
+        &self,
+        req: &CreateSwapRequest,
+        integrator_jwt: Option<&str>,
+    ) -> Result<(), ClientError> {
         let path = "/v1/swap";
         let body = serde_json::to_vec(req)?;
         let headers = self.prepare_headers(
@@ -206,15 +339,15 @@ impl HttpClient {
             self.identity()?,
         )?;
 
-        let resp = self
-            .http
-            .post(format!("{}{}", self.base_url, path))
+        let mut request = self
+            .request(Method::POST, path)
             .headers(headers)
             .header(CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await?;
-        check(resp).await?;
+            .body(body);
+        if let Some(jwt) = integrator_jwt {
+            request = request.header(INTEGRATOR_JWT_HEADER, jwt);
+        }
+        check(request.send().await?).await?;
         Ok(())
     }
 
@@ -231,23 +364,21 @@ impl HttpClient {
         )?;
 
         let resp = self
-            .http
-            .get(format!("{}{}", self.base_url, path))
+            .request(Method::GET, &path)
             .headers(headers)
             .send()
             .await?;
         json(check(resp).await?).await
     }
 
-    /// Fetches the paginated swap history for a user.
-    pub async fn list_swaps(&self, query: &SwapListQuery) -> Result<SwapListResponse, ClientError> {
+    /// One page of this wallet's swaps, newest first.
+    pub async fn list_swaps(&self, filter: &SwapFilter) -> Result<SwapListResponse, ClientError> {
         let path = "/v1/swap";
         let identity = self.identity()?;
 
         let mut request = self
-            .http
-            .get(format!("{}{}", self.base_url, path))
-            .query(query)
+            .request(Method::GET, path)
+            .query(&filter.query(user_id(identity)))
             .build()?;
         let target = match request.url().query() {
             Some(query) => format!("{path}?{query}"),
@@ -307,8 +438,7 @@ impl HttpClient {
         )?;
 
         let resp = self
-            .http
-            .post(format!("{}{}", self.base_url, path))
+            .request(Method::POST, &path)
             .headers(headers)
             .header(CONTENT_TYPE, "application/json")
             .body(body)
@@ -428,6 +558,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::wallet::SwapWalletExt;
 
     struct RecordedRequest {
         method: String,
@@ -604,7 +735,8 @@ mod tests {
             user_claim_address: None,
             user_refund_address: None,
             payment_hash: None,
-            webhook: None,
+            integrator_id: None,
+            claim_fee_rate: None,
         };
         let expected_body = serde_json::to_vec(&req).unwrap();
         let expected_user_id = req.user_id.clone();
@@ -659,11 +791,99 @@ mod tests {
         });
 
         let client = HttpClient::new(&base_url, Some(&wallet)).unwrap();
-        let result = client.create_swap(&req).await;
+        let result = client.create_swap(&req, None).await;
         let server_result = server.join();
 
         assert!(result.is_ok(), "{result:?}");
         server_result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_swaps_sends_the_filter_for_this_wallet_with_lists_joined() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            let body =
+                br#"{"swaps":[],"pagination":{"total":0,"limit":20,"offset":0,"has_next":false}}"#;
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            request.path
+        });
+
+        let (wallet, _) = Wallet::generate(SwapNetwork::Regtest).unwrap();
+        let client = HttpClient::new(&base_url, Some(&wallet)).unwrap();
+        let filter = SwapFilter {
+            swap_type: Some(SwapType::SwapIn),
+            status: vec!["Claimed".into(), "Refunded".into()],
+            min_amount: Some(10_000),
+            ..SwapFilter::default()
+        };
+        client.list_swaps(&filter).await.unwrap();
+
+        assert_eq!(
+            server.join().unwrap(),
+            format!(
+                "/v1/swap?user_id={}&limit=20&offset=0&swap_type=SwapIn&status=Claimed%2CRefunded\
+                 &min_amount=10000",
+                wallet.user_id().unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn subscribe_url_signs_the_subscribe_path_in_its_query() {
+        let (wallet, _) = Wallet::generate(SwapNetwork::Regtest).unwrap();
+        let client = HttpClient::new("https://anyswap.example/", Some(&wallet)).unwrap();
+
+        let url = client.subscribe_url().unwrap();
+
+        let target = format!("/v1/subscribe/{}", wallet.user_id().unwrap());
+        let (base, query) = url.split_once('?').unwrap();
+        assert_eq!(base, format!("wss://anyswap.example{target}"));
+        let auth = anyswap_core::auth::AuthParams::from_query_params(query).unwrap();
+        assert!(AuthCore::validate_pubkey(
+            &auth.pubkey,
+            &wallet.user_id().unwrap()
+        ));
+        let signed = AuthRequest {
+            method: Method::GET.as_str(),
+            target: &target,
+            body: &[],
+            swap_id: "",
+            timestamp: auth.timestamp,
+        };
+        assert!(AuthCore::validate_signature(
+            &AuthCore::request_digest(&signed, &auth.pubkey),
+            &auth.signature,
+            &auth.pubkey
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_info_sends_no_auth_even_with_a_wallet() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n")
+                .unwrap();
+            request
+        });
+
+        let (wallet, _) = Wallet::generate(SwapNetwork::Regtest).unwrap();
+        let client = HttpClient::new(&base_url, Some(&wallet)).unwrap();
+        let _ = client.get_info().await;
+
+        let request = server.join().unwrap();
+        assert_eq!(request.path, "/v1/info");
+        for header in [IDENTITY_PUBKEY_HEADER, TIMESTAMP_HEADER, SIGNATURE_HEADER] {
+            assert!(!request.headers.contains_key(header), "{header}");
+        }
     }
 
     #[tokio::test]
@@ -692,16 +912,33 @@ mod tests {
 
         let (wallet, _) = Wallet::generate(SwapNetwork::Regtest).unwrap();
         let client = HttpClient::new(&base_url, Some(&wallet)).unwrap();
-        let query = SwapListQuery {
-            user_id: "alice".into(),
-            limit: 100,
-            ..SwapListQuery::default()
-        };
-        let result = client.list_swaps(&query).await;
+        let result = client.list_swaps(&SwapFilter::default()).await;
         server.join().unwrap();
 
         assert!(
             matches!(&result, Err(ClientError::Transport(message)) if message.contains("over")),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fails_a_request_unanswered_past_its_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            stream
+        });
+
+        let client = HttpClient::new(&base_url, None)
+            .unwrap()
+            .with_timeout(Duration::from_millis(200));
+        let result = tokio::time::timeout(Duration::from_secs(5), client.get_info()).await;
+        let _open = server.join().unwrap();
+
+        assert!(
+            matches!(&result, Ok(Err(ClientError::Transport(_)))),
             "{result:?}"
         );
     }

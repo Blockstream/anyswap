@@ -50,7 +50,7 @@ jobs:
       - name: Find unpublished crates
         id: crates
         run: |
-          for crate in core sdk; do
+          for crate in core sdk ffi; do
             status="$(curl -s -o /dev/null -w '%{http_code}' \
               -A "anyswap-release (https://github.com/${GITHUB_REPOSITORY})" \
               "https://crates.io/api/v1/crates/anyswap-${crate}/${VERSION}")"
@@ -63,9 +63,10 @@ jobs:
 
       - uses: rust-lang/crates-io-auth-action@v1
         id: crates-auth
-        if: steps.crates.outputs.core || steps.crates.outputs.sdk
+        if: steps.crates.outputs.core || steps.crates.outputs.sdk || steps.crates.outputs.ffi
 
-      # anyswap-sdk resolves anyswap-core from the registry, so core goes first.
+      # A crate resolves the ones it depends on from the registry, so anyswap-core
+      # goes first and anyswap-ffi last.
       - name: Publish anyswap-core
         if: steps.crates.outputs.core
         env:
@@ -77,6 +78,12 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: cargo publish -p anyswap-sdk --locked
+
+      - name: Publish anyswap-ffi
+        if: steps.crates.outputs.ffi
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: cargo publish -p anyswap-ffi --locked
 
       - name: Build the bindings
         run: |
@@ -121,6 +128,7 @@ jobs:
           scripts/release-notes.sh "$VERSION" \
             "Rust: anyswap-sdk, anyswap-core|crates/sdk/CHANGELOG.md" \
             "TypeScript: @blockstream/anyswap-sdk, @blockstream/anyswap-wasm|ts-sdk/CHANGELOG.md" \
+            "Kotlin and Swift: anyswap-ffi|crates/sdk-ffi/CHANGELOG.md" \
             > notes.md
           grep -q '[^[:space:]]' notes.md || echo "No changes to the SDKs." > notes.md
           prerelease=""

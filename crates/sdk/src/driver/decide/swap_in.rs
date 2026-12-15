@@ -146,9 +146,12 @@ fn state(
             txid: spend.txid.clone(),
             fee: spend.fee,
         },
-        None if record.locked(terms.csv, observed.confs(output.height)) => FundState::Locked {
-            at: output.height.map(|height| height + terms.csv),
-        },
+        None if record.locked(terms.csv, output.coinbase, observed.confs(output.height)) => {
+            let wait = record.refund_wait(terms.csv, output.coinbase);
+            FundState::Locked {
+                at: output.height.map(|height| height + wait),
+            }
+        }
         None if refund_threshold.is_none_or(|threshold| output.value <= threshold) => {
             FundState::Dust
         }

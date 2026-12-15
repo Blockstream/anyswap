@@ -56,6 +56,9 @@ pub struct Output {
     pub utxo: SwapUtxo,
     pub value: u64,
     pub height: Option<Height>,
+    /// Paid by a coinbase transaction, which consensus holds for
+    /// `COINBASE_MATURITY` blocks.
+    pub coinbase: bool,
     pub spend: Option<Spender>,
 }
 
@@ -68,6 +71,8 @@ pub struct Spender {
     /// Its miner fee, `None` on Bitcoin when it spends an output the pass
     /// did not see under the script.
     pub fee: Option<u64>,
+    /// Its fee rate in sat/vB, `None` with `fee`.
+    pub fee_rate: Option<f64>,
 }
 
 /// One successful poll of the server, each part taken on its own terms, so a
@@ -163,10 +168,15 @@ pub(crate) async fn observe(
         .into_iter()
         .partition(|entry| entry.height.is_some());
     let pending = !history.pending.is_empty() || !unconfirmed.is_empty();
-    let txs = confirmed
+    let mut txs = confirmed
         .into_iter()
         .map(|entry| Tx::decode(terms.chain, &entry.hex).map(|tx| (entry, tx)))
         .collect::<Result<Vec<_>, _>>()?;
+    // Consensus holds a coinbase output for 100 blocks, which may leave the
+    // claim no time before the server's CSV refund, so it is never an opening.
+    if terms.side == Side::Dest {
+        txs.retain(|(_, tx)| !tx.is_coinbase());
+    }
 
     let mut outputs: Vec<Output> = txs
         .iter()
@@ -175,6 +185,7 @@ pub(crate) async fn observe(
                 value: script.value(&utxo).unwrap_or_default(),
                 utxo,
                 height: entry.height,
+                coinbase: tx.is_coinbase(),
                 spend: None,
             })
         })
@@ -196,8 +207,8 @@ pub(crate) async fn observe(
     // The history carries no mempool body, so a spend waiting there is asked
     // of the output itself. Only outputs a decision reads are asked, at most
     // `FUNDS_PER_PASS` strays with those in our refund first, and only the
-    // opening's answer is needed to go on, so dust paid to the address cannot
-    // stall a pass.
+    // answers of the opening and of a stray in our refund are needed to go
+    // on, so dust paid to the address cannot stall a pass.
     let amount = match terms.side {
         Side::Source => record.send_amount,
         Side::Dest => record.receive_amount,
@@ -216,8 +227,10 @@ pub(crate) async fn observe(
         output.spend = spend_of(terms, script, chain, output, &values).await?;
     }
     for output in strays {
-        if let Ok(spend) = spend_of(terms, script, chain, output, &values).await {
-            output.spend = spend;
+        match spend_of(terms, script, chain, output, &values).await {
+            Ok(spend) => output.spend = spend,
+            Err(e) if refunding(record, output) => return Err(e),
+            Err(_) => {}
         }
     }
     outputs.sort_by(|a, b| {
@@ -275,7 +288,7 @@ fn stray_read(
     output: &Output,
 ) -> bool {
     let refundable = refund_threshold.is_some_and(|threshold| output.value > threshold)
-        && !record.locked(terms.csv, confs(tip, output.height));
+        && !record.locked(terms.csv, output.coinbase, confs(tip, output.height));
     terms.side == Side::Source && (refundable || refunding(record, output))
 }
 
@@ -328,6 +341,7 @@ fn spender(
         height,
         path,
         fee: tx.fee(|prev| values.get(prev).copied()),
+        fee_rate: tx.fee_rate(|prev| values.get(prev).copied()),
     })
 }
 

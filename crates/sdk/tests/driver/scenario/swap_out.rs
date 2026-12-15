@@ -215,7 +215,21 @@ async fn restored_after_a_lost_store_claims_by_keypath() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn restored_without_the_servers_key_outbids_its_keypath_claim() {
+async fn restored_gets_back_the_quoted_claim_fee_rate_without_bumps() {
+    let mut world = World::bitcoin();
+    let swap = world.swap_out(100_000).await;
+    let swap_id = swap.swap_id();
+    let quoted = swap.record().await.unwrap().claim_fee_rate;
+    swap.bump(quoted.unwrap() + 10.0).await.unwrap();
+    world.lose_store();
+
+    let restored = world.restore(swap_id).await.record().await.unwrap();
+
+    assert_eq!(restored.claim_fee_rate, quoted);
+}
+
+#[tokio::test(start_paused = true)]
+async fn restored_without_the_servers_key_outbids_its_keypath_claim_once_bumped() {
     let mut world = World::bitcoin();
     let swap = world.swap_out(100_000).await;
     let swap_id = swap.swap_id();
@@ -238,6 +252,14 @@ async fn restored_without_the_servers_key_outbids_its_keypath_claim() {
     });
     world.chain.set_fee_rate(2.0 * world.chain.fee_rate());
     let swap = world.restore(swap_id).await;
+    let Status::Claiming {
+        fee_rate_spike: Some(spike),
+        ..
+    } = swap.step().await.unwrap()
+    else {
+        panic!("the restored claim pays the quoted rate below the estimate");
+    };
+    swap.bump(spike).await.unwrap();
 
     let status = swap.step().await.unwrap();
 
@@ -287,4 +309,147 @@ async fn claims_an_opening_a_reorg_puts_back_after_the_server_cancels() {
 
     assert!(world.server.settled(swap.swap_id()));
     assert!(matches!(status, Status::Completed { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn holds_the_quoted_rate_through_a_spike_until_bumped_and_never_lowers_a_bump() {
+    let world = World::bitcoin();
+    let swap = world.swap_out(100_000).await;
+    world.pay(&swap);
+    world.server.open(swap.swap_id());
+    world.chain.mine(3);
+    swap.step().await.unwrap();
+    let Status::Claiming {
+        claim: Some(claim), ..
+    } = swap.step().await.unwrap()
+    else {
+        panic!("the claim goes out once the server's key is in");
+    };
+    world.chain.set_fee_rate(30.0);
+    let held = swap.step().await.unwrap();
+    swap.bump(30.0).await.unwrap();
+    let lowered = swap.bump(10.0).await;
+
+    let bumped = swap.step().await.unwrap();
+
+    assert!(matches!(lowered, Err(DriverError::NotBumpable(_))));
+    assert_eq!(swap.record().await.unwrap().claim_fee_rate, Some(30.0));
+    assert!(matches!(
+        held,
+        Status::Claiming { claim: Some(ref pending), fee_rate_spike: Some(spike), .. }
+            if *pending == claim && spike == 30.0
+    ));
+    assert!(matches!(
+        bumped,
+        Status::Claiming { claim: Some(ref replacement), fee_rate_spike: None, .. }
+            if *replacement != claim
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn quotes_the_keypath_claim_at_the_estimate() {
+    let world = World::bitcoin();
+
+    let quote = world.quote_swap_out(100_000).await.unwrap();
+
+    assert_eq!(quote.claim_fee_rate, Some(2.0));
+    assert_eq!(quote.claim_fee, Some(222));
+}
+
+#[tokio::test(start_paused = true)]
+async fn quotes_the_claim_at_most_at_max_fee_rate() {
+    let world = World::bitcoin();
+    world.chain.set_fee_rate(150.0);
+
+    let quote = world.quote_swap_out(100_000).await.unwrap();
+
+    assert_eq!(quote.claim_fee_rate, Some(100.0));
+    assert_eq!(quote.claim_fee, Some(11_100));
+}
+
+#[tokio::test(start_paused = true)]
+async fn quotes_the_claim_at_the_relay_minimum_on_regtest_while_the_chain_is_down() {
+    let world = World::bitcoin();
+    world.chain.down(true);
+
+    let quote = world.quote_swap_out(100_000).await.unwrap();
+
+    assert_eq!(quote.claim_fee_rate, Some(1.0));
+    assert_eq!(quote.claim_fee, Some(111));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refuses_a_claim_fee_rate_that_is_not_a_fee_rate_before_creating_the_swap() {
+    let world = World::bitcoin();
+
+    for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut quote = world.quote_swap_out(100_000).await.unwrap();
+        quote.claim_fee_rate = Some(rate);
+
+        let refused = world.swap_out_from(quote).await;
+
+        assert!(matches!(refused, Err(DriverError::InvalidQuote(_))));
+    }
+    assert_eq!(world.server.swap_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refuses_a_bump_that_is_not_a_fee_rate() {
+    let world = World::bitcoin();
+    let swap = world.swap_out(100_000).await;
+
+    let refused = swap.bump(f64::NAN).await;
+
+    assert!(matches!(refused, Err(DriverError::NotBumpable(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refuses_a_bump_once_the_swap_has_ended() {
+    let world = World::bitcoin();
+    let swap = world.swap_out(100_000).await;
+    let quoted = swap.record().await.unwrap().claim_fee_rate.unwrap();
+    world.pay(&swap);
+    world.server.open(swap.swap_id());
+    let status = world.finish(&swap).await;
+
+    let refused = swap.bump(quoted + 10.0).await;
+
+    assert!(matches!(status, Status::Completed { .. }));
+    assert!(matches!(refused, Err(DriverError::NotBumpable(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refuses_a_bump_below_min_bump_rate_above_the_quoted_rate() {
+    let world = World::bitcoin();
+    let swap = world.swap_out(100_000).await;
+    let quoted = swap.record().await.unwrap().claim_fee_rate.unwrap();
+
+    let refused = swap.bump(quoted + 0.5).await;
+    let accepted = swap.bump(quoted + 1.0).await;
+
+    assert!(matches!(refused, Err(DriverError::NotBumpable(_))));
+    assert!(accepted.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn refuses_a_bump_of_a_swap_whose_claim_follows_the_estimate() {
+    let world = World::bitcoin();
+    let swap = world.swap_out(100_000).await;
+    let mut record = swap.record().await.unwrap();
+    record.claim_fee_rate = None;
+    world.save(&record).await;
+
+    let refused = swap.bump(ChainConfig::bitcoin().max_fee_rate).await;
+
+    assert!(matches!(refused, Err(DriverError::NotBumpable(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn refuses_a_bump_above_max_fee_rate() {
+    let world = World::bitcoin();
+    let swap = world.swap_out(100_000).await;
+
+    let refused = swap.bump(ChainConfig::bitcoin().max_fee_rate + 1.0).await;
+
+    assert!(matches!(refused, Err(DriverError::NotBumpable(_))));
 }

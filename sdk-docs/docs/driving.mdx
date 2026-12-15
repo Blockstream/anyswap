@@ -16,8 +16,9 @@ server for one swap, saves what changed, and acts on it.
 let mut updates = driver.subscribe();
 tokio::spawn(driver.run());
 while let Some(swap) = updates.next().await {
+    let id = swap.swap_id();
     let record = swap.record().await?;
-    println!("{} {:?} {:?}", swap.swap_id(), record.status, swap.error());
+    println!("{id} {:?} {:?}", record.status, swap.error());
 }
 ```
 
@@ -73,7 +74,7 @@ while (!(await swap.isTerminal())) {
   try {
     console.log(await swap.advance());
   } catch (e) {
-    if (!(e instanceof DriverError && e.retryable)) throw e;
+    if (!(isDriverError(e) && e.retryable)) throw e;
   }
 }
 ```
@@ -94,25 +95,25 @@ SwapIn, a terminal status can still leave [refunds](refunds.mdx) moving.
 A failing pass sets the swap's `error`, and the next pass retries. A pass that
 works clears it and yields the swap once more.
 
-| What fails                                           | `error` | Then                                                    |
-| ---------------------------------------------------- | ------- | ------------------------------------------------------- |
-| Reading a chain                                      | set     | the swap waits for the chain                            |
-| Broadcasting a claim or a refund                     | set     | the next pass broadcasts again                          |
-| Reading the server                                   | not set | the swap moves on from the chain; `server_error` is set |
-| The server taking a cancel, or a SwapIn's refund key | set     | the next pass sends it again                            |
+| What fails                                           | `error` | Then                                                                                   |
+| ---------------------------------------------------- | ------- | -------------------------------------------------------------------------------------- |
+| Reading a chain                                      | set     | the swap waits for the chain                                                           |
+| Broadcasting a claim or a refund                     | set     | the next pass broadcasts again                                                         |
+| Reading the server                                   | not set | the swap moves on from the chain; <Id rust="server_error()" ts="serverError" /> is set |
+| The server taking a cancel, or a SwapIn's refund key | set     | the next pass sends it again                                                           |
 
 <Id rust="error.retryable()" ts="error.retryable" /> is true for an outage the
 next pass may outlive, such as an unreachable chain or server, and false for
 an error that needs attention.
 
 <Id rust="swap.server_error()" ts="swap.serverError" /> is set while the server
-cannot be read, and `server_status` keeps the last label meanwhile. The pass
-that sets or clears it yields the swap. It stays unset once the swap is
-`Completed` or `Canceled`.
+cannot be read, and <Id rust="server_status" ts="serverStatus" /> keeps the
+last label meanwhile. The pass that sets or clears it yields the swap. It stays
+unset once the swap is `Completed` or `Canceled`.
 
 :::note[TypeScript]
 
-`client.signals({ onConnectionChange })` reports when the server's WebSocket
-drops and when it is back, for a reconnecting hint.
+`new WebSocketSignals(client, { onConnectionChange })` reports when the
+server's WebSocket drops and when it is back, for a reconnecting hint.
 
 :::

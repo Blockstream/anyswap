@@ -6,6 +6,7 @@ mod swap_out;
 
 use anyswap_core::invoice;
 use bitcoin::secp256k1::SecretKey;
+pub(crate) use swap_out::replacement_rate;
 
 use super::{
     config::ChainConfig,

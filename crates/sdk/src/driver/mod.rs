@@ -12,6 +12,7 @@ mod clock;
 mod config;
 mod decide;
 mod error;
+mod integrator;
 mod observe;
 mod record;
 mod rt;
@@ -29,7 +30,7 @@ use anyswap_core::{
     PROTOCOL_VERSION,
     api::{CancelRequest, CreateSwapRequest},
     fee, invoice,
-    types::{Chain, SwapNetwork, SwapType},
+    types::{Chain, NATIVE_ASSET, SwapNetwork, SwapType},
     utils::validate_user_address,
 };
 use async_trait::async_trait;
@@ -40,13 +41,15 @@ use tokio::sync::{
 };
 use uuid::Uuid;
 
+use self::decide::replacement_rate;
 pub use self::{
-    accept::{Quote, RestoreReport, TargetAmount},
+    accept::{Quote, RestoreReport, TargetAmount, check_invoice, quote},
     chain::{ChainClient, ChainError, History, HistoryTx},
     clock::{Clock, SystemClock},
     config::{ChainConfig, Config},
     decide::{Action, Decision, Message, Path, Spend, decide, funds},
-    error::{DriverError, Refusal},
+    error::{DriverError, DriverErrorCode, Refusal},
+    integrator::{Integrator, IntegratorError, IntegratorTerms},
     observe::{Observed, Output, Report, Server, Spender},
     record::{
         CancelReason, Endpoint, Fund, FundState, Height, MemoryStore, Sent, ServerCancel,
@@ -128,6 +131,7 @@ struct SwapLock {
 /// Where `run` is: never started, looping, told to stop and finishing its
 /// pass, or exited. Stopped is final.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum RunState {
     Idle,
     Running,
@@ -148,6 +152,8 @@ pub struct Driver<W: SwapWallet> {
     config: Config,
     destinations: Option<Arc<dyn Destinations>>,
     clock: Arc<dyn Clock>,
+    /// The integrator's ID and its server.
+    integrator: Option<(String, Arc<dyn Integrator>)>,
 }
 
 /// Where funds land when a swap is created without an address.
@@ -172,6 +178,7 @@ impl<W: SwapWallet> Clone for Driver<W> {
             config: self.config.clone(),
             destinations: self.destinations.clone(),
             clock: self.clock.clone(),
+            integrator: self.integrator.clone(),
         }
     }
 }
@@ -201,6 +208,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
             config: Config::default(),
             destinations: None,
             clock: Arc::new(SystemClock),
+            integrator: None,
         }
     }
 
@@ -249,6 +257,18 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         self
     }
 
+    /// Attributes every swap this driver creates to the integrator
+    /// `integrator_id`, with a JWT `integrator` gets for each, and quotes on
+    /// the terms it gives.
+    pub fn with_integrator(
+        mut self,
+        integrator_id: impl Into<String>,
+        integrator: impl Integrator + 'static,
+    ) -> Self {
+        self.integrator = Some((integrator_id.into(), Arc::new(integrator)));
+        self
+    }
+
     /// Counts every wall-clock deadline on `clock` instead of the system's,
     /// such as a test's clock that it moves itself.
     pub fn with_clock(mut self, clock: impl Clock + 'static) -> Self {
@@ -270,10 +290,11 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         let _ = self.core.signals.send(swap_id);
     }
 
-    /// A quote for a swap from `source` to `dest`, an end being Lightning
-    /// when its chain is `None`, pinned by the amount the user receives or
-    /// the amount they spend. Pinned by what they spend, the terms are
-    /// inverted against the one read of `/v1/info` the quote comes from.
+    /// The [`quote`] of the server's `/v1/info` read now, refused as
+    /// [`swap_in`](Self::swap_in) and [`swap_out`](Self::swap_out) would refuse
+    /// it. A SwapOut's claim fee rate is the chain's estimate at
+    /// `fee_conf_target`, at most its `max_fee_rate`, so quoting one fails
+    /// while the chain backend is unreachable.
     pub async fn quote(
         &self,
         source: Option<Chain>,
@@ -283,17 +304,37 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         for chain in [source, dest].into_iter().flatten() {
             self.chain(chain)?;
         }
+        let claim_fee_rate = match (source, dest) {
+            (None, Some(chain)) => {
+                let registered = self.chain(chain)?;
+                let rate = registered
+                    .fee_rate(
+                        self.config.fee_conf_target,
+                        self.config.fee_rate_cache_ttl,
+                        self.clock.now(),
+                    )
+                    .await?;
+                if !accept::is_fee_rate(rate) {
+                    return Err(ChainError(format!("fee estimate {rate} is not a fee rate")).into());
+                }
+                Some(rate.min(registered.config.max_fee_rate))
+            }
+            _ => None,
+        };
         let info = rt::bounded(self.config.server_timeout, self.core.client.get_info()).await?;
-        let policy_asset = self.core.ctx.liquid().map(|liquid| liquid.policy_asset);
-        accept::quote(
-            info,
-            self.core.ctx.network(),
-            policy_asset,
-            source,
-            dest,
-            target,
-            self.clock.now(),
-        )
+        let terms = match &self.integrator {
+            Some((_, integrator)) => {
+                Some(rt::bounded(self.config.server_timeout, integrator.terms(source, dest)).await?)
+            }
+            None => None,
+        };
+        let quote = accept::quote(&info, source, dest, target, claim_fee_rate, terms)?;
+        let swap_type = match quote.source_chain {
+            Some(_) => SwapType::SwapIn,
+            None => SwapType::SwapOut,
+        };
+        self.check_quote(&quote, swap_type)?;
+        Ok(quote)
     }
 
     /// Creates a SwapIn against `quote` with the invoice minted for its
@@ -302,7 +343,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
     /// without one the destinations hook is asked when there is something to
     /// take, or `refund` is called with one. Refused unless the server waits
     /// out the chain's `funding_timeout` and `min_confs + 1` blocks more, and
-    /// the invoice outlasts those blocks.
+    /// the invoice passes [`check_invoice`] with the chain's config.
     pub async fn swap_in(
         &self,
         quote: Quote,
@@ -310,12 +351,12 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         refund_address: Option<String>,
     ) -> Result<Handle<W>, DriverError> {
         let chain = self.check_quote(&quote, SwapType::SwapIn)?;
-        let msat =
-            invoice::amount_msat(&claim_invoice).map_err(|e| Refusal::Invoice(e.to_string()))?;
-        if Some(msat) != quote.receive_amount.checked_mul(1000) {
-            return Err(Refusal::Invoice("amount is not the quoted one".into()).into());
-        }
         let chain_config = &self.chain(chain)?.config;
+        let refused =
+            accept::check_invoice_at(&quote, &claim_invoice, chain_config, self.clock.now());
+        if let Some(refusal) = refused.into_iter().next() {
+            return Err(refusal);
+        }
         let funding_timeout = chain_config.funding_timeout.as_secs();
         let confirm = (u64::from(chain_config.min_confs) + 1) * chain_config.block_time;
         if let Some(await_opening_tx) = quote
@@ -327,15 +368,6 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
                 confirm,
                 await_opening_tx,
             }
-            .into());
-        }
-        let left = invoice::expiry_at(&claim_invoice)
-            .map_err(|e| Refusal::Invoice(e.to_string()))?
-            .saturating_sub(self.clock.now());
-        if left <= confirm {
-            return Err(Refusal::Invoice(format!(
-                "expires in {left} s, within the {confirm} s a deposit takes to confirm"
-            ))
             .into());
         }
         if let Some(refund_address) = &refund_address {
@@ -350,10 +382,12 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         let wallet = self.core.ctx.wallet();
         let swap_id = Uuid::new_v4();
         let liquid = chain == Chain::Liquid;
+        let user_id = wallet.user_id().map_err(wallet_error)?;
+        let jwt = self.integrator_jwt(&quote, swap_id, &user_id).await?;
         let req = CreateSwapRequest {
             protocol_version: PROTOCOL_VERSION.into(),
             swap_id,
-            user_id: wallet.user_id().map_err(wallet_error)?,
+            user_id,
             source_chain: quote.source_chain,
             source_asset_id: quote.source_asset_id,
             dest_chain: quote.dest_chain,
@@ -381,18 +415,24 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
             user_claim_address: None,
             user_refund_address: refund_address,
             payment_hash: None,
-            webhook: None,
+            integrator_id: self
+                .integrator
+                .as_ref()
+                .map(|(integrator_id, _)| integrator_id.clone()),
+            claim_fee_rate: None,
         };
         let started_at = self.clock.now();
         let limit = self.config.server_timeout;
-        rt::bounded(limit, self.core.client.create_swap(&req)).await?;
+        rt::bounded(limit, self.core.client.create_swap(&req, jwt.as_deref())).await?;
         let record = self.adopt(&req, started_at).await?;
         Handle::new(self.clone(), &record)
     }
 
     /// Creates a SwapOut against `quote` paying `claim_address`, or the
     /// destinations hook's address without one. The handle carries the hold
-    /// invoice to pay. Refused, and canceled at the server, when the hold
+    /// invoice to pay. The claim pays the quote's `claim_fee_rate`, at most the
+    /// chain's `max_fee_rate`, and a quote without a valid one fails with
+    /// `InvalidQuote`. Refused, and canceled at the server, when the hold
     /// invoice outlasts the chain's `funding_timeout`.
     pub async fn swap_out(
         &self,
@@ -400,6 +440,11 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         claim_address: Option<String>,
     ) -> Result<Handle<W>, DriverError> {
         let chain = self.check_quote(&quote, SwapType::SwapOut)?;
+        let claim_fee_rate = quote
+            .claim_fee_rate
+            .filter(|rate| accept::is_fee_rate(*rate))
+            .ok_or(DriverError::InvalidQuote("no claim fee rate"))?
+            .min(self.chain(chain)?.config.max_fee_rate);
         let claim_address = match (claim_address, &self.destinations) {
             (Some(address), _) => address,
             (None, Some(destinations)) => destinations
@@ -418,10 +463,12 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         let wallet = self.core.ctx.wallet();
         let swap_id = Uuid::new_v4();
         let liquid = chain == Chain::Liquid;
+        let user_id = wallet.user_id().map_err(wallet_error)?;
+        let jwt = self.integrator_jwt(&quote, swap_id, &user_id).await?;
         let req = CreateSwapRequest {
             protocol_version: PROTOCOL_VERSION.into(),
             swap_id,
-            user_id: wallet.user_id().map_err(wallet_error)?,
+            user_id,
             source_chain: quote.source_chain,
             source_asset_id: quote.source_asset_id,
             dest_chain: quote.dest_chain,
@@ -447,11 +494,15 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
             payment_hash: Some(hex::encode(
                 wallet.payment_hash(&swap_id).map_err(wallet_error)?,
             )),
-            webhook: None,
+            integrator_id: self
+                .integrator
+                .as_ref()
+                .map(|(integrator_id, _)| integrator_id.clone()),
+            claim_fee_rate: Some(claim_fee_rate),
         };
         let started_at = self.clock.now();
         let limit = self.config.server_timeout;
-        rt::bounded(limit, self.core.client.create_swap(&req)).await?;
+        rt::bounded(limit, self.core.client.create_swap(&req, jwt.as_deref())).await?;
         let record = self.adopt(&req, started_at).await?;
         Handle::new(self.clone(), &record)
     }
@@ -644,17 +695,51 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         Ok(())
     }
 
-    /// The quote's on-chain end, once the quote is for `swap_type` and fresh.
+    /// The quote's on-chain end, once the quote is for `swap_type`, on the
+    /// wallet's network, and for a chain with a client and the asset we trade
+    /// on it.
     fn check_quote(&self, quote: &Quote, swap_type: SwapType) -> Result<Chain, DriverError> {
-        let chain = match (swap_type, quote.source_chain, quote.dest_chain) {
-            (SwapType::SwapIn, Some(chain), None) | (SwapType::SwapOut, None, Some(chain)) => chain,
+        let (chain, asset) = match (swap_type, quote.source_chain, quote.dest_chain) {
+            (SwapType::SwapIn, Some(chain), None) => (chain, &quote.source_asset_id),
+            (SwapType::SwapOut, None, Some(chain)) => (chain, &quote.dest_asset_id),
             _ => return Err(DriverError::WrongSwapType),
         };
+        let network = self.core.ctx.network();
+        if quote.network != network {
+            return Err(Refusal::Network {
+                expected: network,
+                found: quote.network,
+            }
+            .into());
+        }
         self.chain(chain)?;
-        if self.clock.now() >= quote.expires_at {
-            return Err(DriverError::QuoteExpired);
+        let ours = match chain {
+            Chain::Bitcoin => NATIVE_ASSET.to_string(),
+            Chain::Liquid => {
+                let liquid = self.core.ctx.liquid().ok_or(Refusal::LiquidNotConfigured)?;
+                liquid.policy_asset.to_string()
+            }
+        };
+        if asset.as_deref() != Some(ours.as_str()) {
+            return Err(Refusal::Asset(asset.clone().unwrap_or_default()).into());
         }
         Ok(chain)
+    }
+
+    /// The integrator's JWT for the swap `quote` creates as `swap_id` for
+    /// `user_id`, or none without an integrator.
+    async fn integrator_jwt(
+        &self,
+        quote: &Quote,
+        swap_id: Uuid,
+        user_id: &str,
+    ) -> Result<Option<String>, DriverError> {
+        let Some((_, integrator)) = &self.integrator else {
+            return Ok(None);
+        };
+        let claim = quote.claim(swap_id, user_id.to_owned());
+        let jwt = rt::bounded(self.config.server_timeout, integrator.jwt(&claim)).await?;
+        Ok(Some(jwt))
     }
 
     fn chain(&self, chain: Chain) -> Result<&Registered, DriverError> {
@@ -778,6 +863,7 @@ async fn listen<W: SwapWallet + MaybeSend + MaybeSync + 'static>(
 /// when the server confirms it, and `TooLate` means the payment landed first
 /// and the swap continues.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Cancellation {
     Requested,
     TooLate,
@@ -940,6 +1026,53 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Handle<W> {
         let _guard = self.driver.lock(id).await;
         let mut record = self.driver.load(id).await?;
         self.driver.refund(&mut record, destination).await
+    }
+
+    /// SwapOut only. Raises our claim's rate to `fee_rate` sat/vB, and the
+    /// next pass replaces the claim in the mempool. `Ok` means the rate is
+    /// kept, not that a node took the replacement. Fails with `NotBumpable`
+    /// unless `fee_rate` is at least [`fee::min_bump_rate`] above our claim's
+    /// rate and within `max_fee_rate`.
+    pub async fn bump(&self, fee_rate: f64) -> Result<(), DriverError> {
+        self.expect(SwapType::SwapOut)?;
+        let id = self.swap_id;
+        let _guard = self.driver.lock(id).await;
+        let mut record = self.driver.load(id).await?;
+        let chain = record.dest.chain.ok_or_else(|| record.missing("chain"))?;
+        let max_fee_rate = self.driver.chain(chain)?.config.max_fee_rate;
+        if !accept::is_fee_rate(fee_rate) {
+            return Err(DriverError::NotBumpable("not a fee rate"));
+        }
+        if fee_rate > max_fee_rate {
+            return Err(DriverError::NotBumpable("above max_fee_rate"));
+        }
+        let Some(planned) = record.claim_fee_rate else {
+            return Err(DriverError::NotBumpable("the claim follows the estimate"));
+        };
+        if fee_rate <= planned {
+            return Err(DriverError::NotBumpable(
+                "not above the claim's rate already kept",
+            ));
+        }
+        let pending = match record.status {
+            Status::Claiming {
+                fee_rate: Some(rate),
+                ..
+            } => Some(rate),
+            _ => None,
+        };
+        if fee_rate < replacement_rate(chain, pending.unwrap_or(planned)) {
+            return Err(DriverError::NotBumpable(
+                "less than the smallest raise nodes relay above the claim's rate",
+            ));
+        }
+        if record.status.is_terminal() {
+            return Err(DriverError::NotBumpable("the swap has ended"));
+        }
+        record.claim_fee_rate = Some(fee_rate);
+        self.driver.core.store.save(&record).await?;
+        self.driver.core.wake.notify_one();
+        Ok(())
     }
 
     fn expect(&self, swap_type: SwapType) -> Result<(), DriverError> {

@@ -12,7 +12,7 @@ SDK bundles all but `Destinations`, and any of them can be your own.
 | `SwapStore`    | `MemoryStore`, for tests                    | keep records in your database                        | [The store](recovery.mdx#the-store)     |
 | `ChainClient`  | `BitcoinEsplora`, `LiquidEsplora`           | read another backend, such as Electrum               | [Chain client](#chain-client)           |
 | `ServerClient` | <Id rust="HttpClient" ts="AnySwapClient" /> | log calls, or reach the server another way           | [Server client](#server-client)         |
-| `Signals`      | `client.signals()`, the server's WebSocket  | get updates where the bundled WebSocket does not run | [Signals](#signals)                     |
+| `Signals`      | <Id rust="client.signals()" ts="WebSocketSignals" />, the server's WebSocket | get updates where the bundled WebSocket does not run | [Signals](#signals) |
 | `Destinations` | none; addresses are given per swap          | mint addresses on demand                             | [Refunds](refunds.mdx#where-refunds-go) |
 
 :::note[Rust]
@@ -45,14 +45,9 @@ a call takes.
 
 Wrap the bundled client and forward each call, passing its answer back
 unchanged, errors included. The server takes a swap's calls only when the
-wallet's identity key signs them, and the bundled client does that.
-
-:::note[TypeScript]
-
-`AnySwapClient` takes a `fetchFn`, which covers a proxy or another transport
-with no server client of your own.
-
-:::
+wallet's identity key signs them, and the bundled client does that. Forward a
+create's [integrator](enterprise.mdx) JWT too, or the server refuses its
+attributed swaps.
 
 ## Signals
 
@@ -61,5 +56,6 @@ the [poll interval](configuration.mdx#driver) is up. They change only timing:
 a lost, repeated or wrong id never changes an outcome, and a flood brings at
 most one pass per 5 s.
 
-`next` returns a `swap_id`, or <Id rust="None" ts="undefined" /> while the
-channel is down, and the driver then asks again after the poll interval.
+`next` returns a <Id rust="swap_id" ts="swapId" />, or
+<Id rust="None" ts="undefined" /> while the channel is down, and the driver
+then asks again after the poll interval.

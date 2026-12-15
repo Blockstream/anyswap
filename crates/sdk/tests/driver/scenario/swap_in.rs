@@ -210,7 +210,7 @@ async fn refuses_an_invoice_that_ends_before_a_deposit_can_confirm() {
 
     assert!(matches!(
         refused,
-        Err(DriverError::Refused(Refusal::Invoice(_)))
+        Err(DriverError::Refused(Refusal::InvoiceExpiry { .. }))
     ));
 }
 
@@ -275,4 +275,14 @@ async fn step_fails_retryably_while_the_chain_is_down() {
     let error = swap.step().await.unwrap_err();
 
     assert!(error.retryable());
+}
+
+#[tokio::test(start_paused = true)]
+async fn bump_is_refused_on_a_swap_in() {
+    let world = World::bitcoin();
+    let swap = world.swap_in(100_000).await;
+
+    let refused = swap.bump(30.0).await;
+
+    assert!(matches!(refused, Err(DriverError::WrongSwapType)));
 }

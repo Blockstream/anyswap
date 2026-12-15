@@ -36,25 +36,7 @@ pub fn spawn(future: impl Future<Output = ()> + MaybeSend + 'static) {
     wasm_bindgen_futures::spawn_local(future);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn sleep(duration: Duration) {
-    tokio::time::sleep(duration).await;
-}
-
-#[cfg(target_arch = "wasm32")]
-#[wasm_bindgen::prelude::wasm_bindgen]
-extern "C" {
-    /// The global `setTimeout`, so this works in a worker as well as a window.
-    #[wasm_bindgen(js_name = setTimeout)]
-    fn set_timeout(handler: &js_sys::Function, millis: i32);
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) async fn sleep(duration: Duration) {
-    let millis = duration.as_millis().min(i32::MAX as u128) as i32;
-    let promise = js_sys::Promise::new(&mut |resolve, _| set_timeout(&resolve, millis));
-    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-}
+pub(crate) use anyswap_core::utils::sleep;
 
 /// The error a request ends in when it goes unanswered for `limit`.
 pub(crate) trait Timeout {

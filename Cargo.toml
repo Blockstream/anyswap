@@ -3,17 +3,19 @@ members = [
     "crates/core",
     "crates/sdk",
     "crates/sdk-wasm",
+    "crates/sdk-ffi",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "1.14.0"
+version = "1.15.0"
 license = "MIT"
 repository = "https://github.com/Blockstream/anyswap"
 rust-version = "1.91"
 
 [workspace.dependencies]
-anyswap-core = { path = "crates/core", version = "~1.14.0" }
+anyswap-core = { path = "crates/core", version = "~1.15.0" }
+anyswap-sdk = { path = "crates/sdk", version = "~1.15.0" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 futures-util = "0.3"
 anyhow = "1.0"
@@ -34,5 +36,9 @@ strum ={ version = "0.26", features = ["derive"] }
 hex = "0.4"
 tracing = "0.1"
 utoipa = { version = "6.0", features = ["uuid"] }
-esplora-client = { version = "0.12", default-features = false, features = ["async-https-rustls", "tokio"] }
+# `json`, not `js`: it declares `None` as `null` and maps as plain objects, as
+# the wasm bindings serialize them.
+tsify = { version = "0.5.8", default-features = false, features = ["json"] }
+# Pinned to the release Gobley generates Kotlin Multiplatform bindings for.
+uniffi = "=0.29.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

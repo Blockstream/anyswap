@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     swap_script::{SpendPath, SwapScript, Terms, Tx},
+    types::Outpoint,
     utxo::SwapUtxo,
     wallet::SwapWallet,
 };
@@ -44,6 +45,8 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
     /// A failed action or save fails the
     /// pass only at its end, so neither a message the server cannot take nor
     /// a store that cannot write holds back a refund the chain alone allows.
+    /// A pass whose refund went out returns its txid instead, and the next
+    /// pass retries the action.
     async fn pass(
         &self,
         record: &mut SwapRecord,
@@ -79,7 +82,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         let decision = decide(record, &terms, &observed, &chain.config);
         let applied = self.apply(record, &terms, &script, decision, chain).await;
         record.funds = funds(record, &terms, &observed, &chain.config, &record.status);
-        if record.status.is_terminal() {
+        if record.status.is_terminal() && !observed.pending {
             record.ended_at.get_or_insert(observed.now);
         }
         let server_moved = {
@@ -107,9 +110,10 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         if matches!(refund, Ok(Some(_))) {
             self.core.store.save(record).await?;
             self.emit(record);
+        } else {
+            saved?;
+            applied?;
         }
-        saved?;
-        applied?;
         let txid = refund?;
         let cleared = self.core.errors.lock().unwrap().remove(&record.swap_id);
         if cleared.is_some() || server_moved {
@@ -141,14 +145,19 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
             }
             Some(Action::Spend(spend)) => {
                 let broadcast = self.spend(record, terms, script, spend, chain).await;
-                if let Ok(Some((txid, paid))) = &broadcast
+                if let Ok(Some((txid, (paid, paid_rate)))) = &broadcast
                     && let Status::Claiming {
-                        claim, confs, fee, ..
+                        claim,
+                        confs,
+                        fee,
+                        fee_rate,
+                        ..
                     } = &mut status
                 {
                     *claim = Some(txid.clone());
                     *confs = 0;
                     *fee = *paid;
+                    *fee_rate = *paid_rate;
                 }
                 broadcast.map(drop)
             }
@@ -215,8 +224,8 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         Ok(())
     }
 
-    /// Broadcasts the claim, returning its txid and fee, or `None` when the
-    /// spend it replaces stands.
+    /// Broadcasts the claim, returning its txid, fee and fee rate, or `None`
+    /// when the spend it replaces stands.
     async fn spend(
         &self,
         record: &SwapRecord,
@@ -224,7 +233,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         script: &SwapScript,
         spend: Spend,
         chain: &Registered,
-    ) -> Result<Option<(String, Option<u64>)>, DriverError> {
+    ) -> Result<Option<(String, (Option<u64>, Option<f64>))>, DriverError> {
         let Spend::Claim {
             utxo,
             path,
@@ -360,7 +369,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         if asked {
             record.endpoint_mut(terms.side).destination = Some(destination);
         }
-        let fee = built_fee(terms, script, &tx_hex, &utxos);
+        let (fee, _) = built_fee(terms, script, &tx_hex, &utxos);
         for fund in &mut record.funds {
             if utxos.iter().any(|utxo| utxo.outpoint() == fund.outpoint) {
                 fund.state = FundState::Refunding {
@@ -373,11 +382,20 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
     }
 }
 
-/// The fee of a spend of `utxos` just built, before any pass observes it.
-fn built_fee(terms: &Terms, script: &SwapScript, tx_hex: &str, utxos: &[SwapUtxo]) -> Option<u64> {
-    let tx = Tx::decode(terms.chain, tx_hex).ok()?;
-    tx.fee(|prev| {
+/// The fee and fee rate of a spend of `utxos` just built, before any pass
+/// observes it.
+fn built_fee(
+    terms: &Terms,
+    script: &SwapScript,
+    tx_hex: &str,
+    utxos: &[SwapUtxo],
+) -> (Option<u64>, Option<f64>) {
+    let Ok(tx) = Tx::decode(terms.chain, tx_hex) else {
+        return (None, None);
+    };
+    let value = |prev: &Outpoint| {
         let utxo = utxos.iter().find(|utxo| utxo.outpoint() == *prev)?;
         script.value(utxo)
-    })
+    };
+    (tx.fee(value), tx.fee_rate(value))
 }

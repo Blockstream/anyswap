@@ -23,23 +23,23 @@ import { join } from "node:path";
 import {
   initializeWasm,
   AnySwapClient,
+  BitcoinEsplora,
   Wallet,
+  WebSocketSignals,
   SwapContext,
   Driver,
-  DriverError,
-  Chain,
-  SwapNetwork,
+  isDriverError,
   generateMnemonic,
   amountMsatFromInvoice,
   type DriverStatus,
   type Fund,
   type SwapHandle,
+  type SwapNetwork,
   type SwapRecord,
   type SwapStore,
 } from "../src";
-import { BitcoinEsplora } from "../src/esplora";
 
-const NETWORK = SwapNetwork.Regtest;
+const NETWORK: SwapNetwork = "regtest";
 const DIR = "anyswap-advance";
 
 function env(name: string): string {
@@ -58,7 +58,7 @@ class FileStore implements SwapStore {
   }
 
   async save(record: SwapRecord): Promise<void> {
-    const path = this.path(record.swap_id);
+    const path = this.path(record.swapId);
     await writeFile(`${path}.tmp`, JSON.stringify(record, null, 2));
     await rename(`${path}.tmp`, path);
   }
@@ -99,14 +99,16 @@ async function setup(
 ): Promise<{ driver: Driver; store: FileStore }> {
   mkdirSync(dir, { recursive: true });
   const wallet = Wallet.fromMnemonic(await mnemonic(dir), NETWORK);
-  const client = new AnySwapClient(env("ANYSWAP_SERVER_URL"), { wallet });
+  const client = new AnySwapClient(env("ANYSWAP_SERVER_URL")).withWallet(
+    wallet,
+  );
   const store = new FileStore(dir);
   const driver = new Driver(new SwapContext(wallet), client, store)
     .withChain(
-      Chain.Bitcoin,
+      "bitcoin",
       new BitcoinEsplora(env("ANYSWAP_BITCOIN_ESPLORA_URL")),
     )
-    .withSignals(client.signals());
+    .withSignals(new WebSocketSignals(client));
   return { driver, store };
 }
 
@@ -128,9 +130,9 @@ async function complete(swap: SwapHandle): Promise<DriverStatus> {
     try {
       const status = await swap.advance();
       console.log(JSON.stringify(status));
-      if (settled(status, (await swap.record()).funds)) return status;
+      if (settled(status, (await swap.record()).funds ?? [])) return status;
     } catch (e) {
-      if (e instanceof DriverError && e.retryable) {
+      if (isDriverError(e) && e.retryable) {
         console.log(`retrying: ${e.message}`);
       } else {
         throw e;
@@ -147,24 +149,22 @@ async function main() {
     case "in": {
       const [bolt11, refundAddress] = args;
       const receiveAmount = amountMsatFromInvoice(bolt11) / 1000n;
-      const quote = await driver.quote({ chain: Chain.Bitcoin }, "lightning", {
+      const quote = await driver.quote("bitcoin", null, {
         receive: receiveAmount,
       });
       const swap = await driver.swapIn(quote, bolt11, refundAddress);
-      const { send_amount } = await swap.record();
+      const { sendAmount } = await swap.record();
       console.log(
-        `${swap.swapId}: deposit ${send_amount} sats to ${await swap.address()}`,
+        `${swap.swapId}: deposit ${sendAmount} sats to ${await swap.address()}`,
       );
       await complete(swap);
       break;
     }
     case "out": {
       const [sats, claimAddress] = args;
-      const quote = await driver.quote(
-        "lightning",
-        { chain: Chain.Bitcoin },
-        { receive: BigInt(sats) },
-      );
+      const quote = await driver.quote(null, "bitcoin", {
+        receive: BigInt(sats),
+      });
       const swap = await driver.swapOut(quote, claimAddress);
       console.log(`${swap.swapId}: pay ${await swap.claimInvoice()}`);
       await complete(swap);

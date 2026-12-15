@@ -1,28 +1,28 @@
 //! The driver's traits implemented by JavaScript objects. The page brings its
-//! own server client, chain client, store and signals, and the loop runs in
-//! Rust over them. `interfaces.ts` is their TypeScript side.
+//! own server client, chain client, store, signals and integrator, and the
+//! loop runs in Rust over them. `interfaces.ts` is their TypeScript side.
 
 use anyswap_sdk::{
     api::{
         CancelRequest, CreateSwapRequest, InfoResponse, RevealClaimRequest, RevealPreimageRequest,
-        SwapListQuery, SwapListResponse, SwapState,
+        SwapClaim, SwapListResponse, SwapState,
     },
-    client::ClientError,
+    client::{ClientError, SwapFilter},
     driver::{
-        ChainClient, ChainError, Destinations, Height, History, HistoryTx, ServerClient, Signals,
-        StoreError, SwapRecord, SwapStore,
+        ChainClient, ChainError, Destinations, Height, History, HistoryTx, Integrator,
+        IntegratorError, IntegratorTerms, ServerClient, Signals, StoreError, SwapRecord, SwapStore,
     },
     types::Chain,
 };
 use async_trait::async_trait;
 use js_sys::{Promise, Reflect};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
-/// What the page implements and what crosses as a plain object, as
-/// TypeScript sees it.
+use crate::js::{from_js, message, to_js};
+
+/// What the page implements, as TypeScript sees it.
 #[wasm_bindgen(typescript_custom_section)]
 const INTERFACES: &str = include_str!("interfaces.ts");
 
@@ -33,11 +33,15 @@ extern "C" {
     #[wasm_bindgen(method, catch, js_name = getInfo)]
     fn js_get_info(this: &JsServerClient) -> Result<Promise, JsValue>;
     #[wasm_bindgen(method, catch, js_name = createSwap)]
-    fn js_create_swap(this: &JsServerClient, body: JsValue) -> Result<Promise, JsValue>;
+    fn js_create_swap(
+        this: &JsServerClient,
+        body: JsValue,
+        integrator_jwt: Option<String>,
+    ) -> Result<Promise, JsValue>;
     #[wasm_bindgen(method, catch, js_name = getSwap)]
     fn js_get_swap(this: &JsServerClient, swap_id: &str) -> Result<Promise, JsValue>;
     #[wasm_bindgen(method, catch, js_name = listSwaps)]
-    fn js_list_swaps(this: &JsServerClient, query: JsValue) -> Result<Promise, JsValue>;
+    fn js_list_swaps(this: &JsServerClient, filter: JsValue) -> Result<Promise, JsValue>;
     #[wasm_bindgen(method, catch, js_name = cancel)]
     fn js_cancel(this: &JsServerClient, swap_id: &str, body: JsValue) -> Result<Promise, JsValue>;
     #[wasm_bindgen(method, catch, js_name = revealClaim)]
@@ -87,19 +91,16 @@ extern "C" {
     #[wasm_bindgen(method, catch, js_name = refundAddress)]
     fn js_refund_address(this: &JsDestinations, chain: &str) -> Result<JsValue, JsValue>;
 
-    #[wasm_bindgen(typescript_type = "Quote")]
-    pub type JsQuote;
-
-    #[wasm_bindgen(typescript_type = "TargetAmount")]
-    pub type JsTargetAmount;
-}
-
-/// The thrown value's message: an `Error`'s own, else its string form.
-pub(super) fn message(e: &JsValue) -> String {
-    if let Some(error) = e.dyn_ref::<js_sys::Error>() {
-        return String::from(error.message());
-    }
-    e.as_string().unwrap_or_else(|| format!("{e:?}"))
+    #[wasm_bindgen(typescript_type = "Integrator")]
+    pub type JsIntegrator;
+    #[wasm_bindgen(method, catch, js_name = getJwt)]
+    fn js_jwt(this: &JsIntegrator, swap: JsValue) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch, js_name = getTerms)]
+    fn js_terms(
+        this: &JsIntegrator,
+        source: Option<String>,
+        dest: Option<String>,
+    ) -> Result<JsValue, JsValue>;
 }
 
 /// Awaits a call that may have thrown before returning its promise.
@@ -107,28 +108,20 @@ async fn call(promise: Result<Promise, JsValue>) -> Result<JsValue, JsValue> {
     JsFuture::from(promise?).await
 }
 
+/// A value returned directly or through a promise.
+async fn value_or_promise(value: Result<JsValue, JsValue>) -> Result<JsValue, JsValue> {
+    match value?.dyn_into::<Promise>() {
+        Ok(promise) => JsFuture::from(promise).await,
+        Err(value) => Ok(value),
+    }
+}
+
 /// A string returned directly or through a promise.
 async fn string_or_promise(value: Result<JsValue, JsValue>) -> Result<String, JsValue> {
-    let value = match value?.dyn_into::<Promise>() {
-        Ok(promise) => JsFuture::from(promise).await?,
-        Err(value) => value,
-    };
-    value
+    value_or_promise(value)
+        .await?
         .as_string()
         .ok_or_else(|| JsValue::from_str("not a string"))
-}
-
-/// The value in its JSON shape, `null` for a `None`: amounts in sats as
-/// decimal strings, every integer a number.
-pub(super) fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
-    value
-        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
-        .map_err(JsValue::from)
-}
-
-/// An integer may come as a number or a `BigInt`; an amount comes as a string.
-pub(super) fn from_js<T: DeserializeOwned>(value: JsValue) -> Result<T, JsValue> {
-    serde_wasm_bindgen::from_value(value).map_err(JsValue::from)
 }
 
 /// A throw with a numeric `status` is the server's answer, with `code` its
@@ -162,9 +155,13 @@ impl ServerClient for JsServerClient {
         from_js(value).map_err(client_error)
     }
 
-    async fn create_swap(&self, req: &CreateSwapRequest) -> Result<(), ClientError> {
+    async fn create_swap(
+        &self,
+        req: &CreateSwapRequest,
+        integrator_jwt: Option<&str>,
+    ) -> Result<(), ClientError> {
         let body = to_js(req).map_err(client_error)?;
-        call(self.js_create_swap(body))
+        call(self.js_create_swap(body, integrator_jwt.map(str::to_owned)))
             .await
             .map_err(client_error)?;
         Ok(())
@@ -177,9 +174,9 @@ impl ServerClient for JsServerClient {
         from_js(value).map_err(client_error)
     }
 
-    async fn list_swaps(&self, query: &SwapListQuery) -> Result<SwapListResponse, ClientError> {
-        let query = to_js(query).map_err(client_error)?;
-        let value = call(self.js_list_swaps(query))
+    async fn list_swaps(&self, filter: &SwapFilter) -> Result<SwapListResponse, ClientError> {
+        let filter = to_js(filter).map_err(client_error)?;
+        let value = call(self.js_list_swaps(filter))
             .await
             .map_err(client_error)?;
         from_js(value).map_err(client_error)
@@ -218,29 +215,6 @@ impl ServerClient for JsServerClient {
     }
 }
 
-#[derive(Deserialize)]
-struct JsHistoryTx {
-    hex: String,
-    #[serde(default)]
-    height: Option<Height>,
-}
-
-impl From<JsHistoryTx> for HistoryTx {
-    fn from(tx: JsHistoryTx) -> Self {
-        Self {
-            hex: tx.hex,
-            height: tx.height,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct JsHistory {
-    confirmed: Vec<JsHistoryTx>,
-    #[serde(default)]
-    pending: Vec<String>,
-}
-
 #[async_trait(?Send)]
 impl ChainClient for JsChainClient {
     async fn height(&self) -> Result<Height, ChainError> {
@@ -264,19 +238,14 @@ impl ChainClient for JsChainClient {
         let value = call(self.js_address_history(address))
             .await
             .map_err(chain_error)?;
-        let history: JsHistory = from_js(value).map_err(chain_error)?;
-        Ok(History {
-            confirmed: history.confirmed.into_iter().map(Into::into).collect(),
-            pending: history.pending,
-        })
+        from_js(value).map_err(chain_error)
     }
 
     async fn outspend(&self, txid: &str, vout: u32) -> Result<Option<HistoryTx>, ChainError> {
         let value = call(self.js_outspend(txid, vout))
             .await
             .map_err(chain_error)?;
-        let spend: Option<JsHistoryTx> = from_js(value).map_err(chain_error)?;
-        Ok(spend.map(Into::into))
+        from_js(value).map_err(chain_error)
     }
 
     async fn broadcast(&self, tx_hex: &str) -> Result<String, ChainError> {
@@ -331,5 +300,34 @@ impl Destinations for JsDestinations {
         string_or_promise(self.js_refund_address(<&str>::from(chain)))
             .await
             .map_err(|e| message(&e))
+    }
+}
+
+/// The page's `Integrator` as the driver's.
+pub(crate) struct AppIntegrator(pub(crate) JsIntegrator);
+
+fn integrator_error(e: JsValue) -> IntegratorError {
+    IntegratorError(message(&e))
+}
+
+#[async_trait(?Send)]
+impl Integrator for AppIntegrator {
+    async fn jwt(&self, swap: &SwapClaim) -> Result<String, IntegratorError> {
+        let swap = to_js(swap).map_err(integrator_error)?;
+        string_or_promise(self.0.js_jwt(swap))
+            .await
+            .map_err(integrator_error)
+    }
+
+    async fn terms(
+        &self,
+        source: Option<Chain>,
+        dest: Option<Chain>,
+    ) -> Result<IntegratorTerms, IntegratorError> {
+        let name = |chain: Option<Chain>| chain.map(|chain| <&str>::from(chain).to_owned());
+        let value = value_or_promise(self.0.js_terms(name(source), name(dest)))
+            .await
+            .map_err(integrator_error)?;
+        from_js(value).map_err(integrator_error)
     }
 }

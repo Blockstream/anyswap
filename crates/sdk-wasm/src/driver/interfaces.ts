@@ -1,38 +1,30 @@
-// What the page implements for the driver, and what crosses it as a plain
-// object. Pasted verbatim into the generated `.d.ts`: declarations only.
+// @ts-nocheck
+
+// What the page implements for the driver, and the error it throws. Pasted
+// verbatim into the generated `.d.ts`: declarations only. The objects that
+// cross it, such as `SwapRecord` and `History`, are declared from the Rust
+// types beside it.
 
 /**
- * The server API as the driver calls it, over the wire objects as they are.
- * Amounts in a body are decimal strings, as on the wire; every integer
- * is a number. A throw with a numeric `status` is the server's
- * answer, its `code` the server's error code; any other throw is the server
- * being unreachable.
+ * The server API as the driver calls it, over the wire objects as they are:
+ * `AnySwapClient`, or one of your own. Amounts in a body are decimal strings,
+ * as on the wire; every integer is a number. A throw with a numeric `status`
+ * is the server's answer, its `code` the server's error code, as an
+ * `AnySwapError` carries them; any other throw is the server being
+ * unreachable.
  */
 export interface ServerClient {
-  getInfo(): Promise<unknown>;
-  createSwap(body: unknown): Promise<void>;
-  getSwap(swapId: string): Promise<unknown>;
-  listSwaps(query: unknown): Promise<unknown>;
-  cancel(swapId: string, body: unknown): Promise<void>;
-  revealClaim(swapId: string, body: unknown): Promise<void>;
-  revealPreimage(swapId: string, body: unknown): Promise<void>;
-}
-
-/** One transaction with its body; `height` is absent in the mempool. */
-export interface HistoryTx {
-  hex: string;
-  height?: number | null;
-}
-
-/**
- * The transactions paying or spending an address. The mempool's come as
- * txids only: anyone can add to it for free, so its bodies are never read.
- */
-export interface History {
-  /** Every confirmed one, with its body. */
-  confirmed: HistoryTx[];
-  /** The txids of those in the mempool. */
-  pending: string[];
+  getInfo(): Promise<InfoResponse>;
+  /**
+   * Sends `integratorJwt`, when there is one, in the
+   * `X-Anyswap-Integrator-Jwt` header.
+   */
+  createSwap(body: CreateSwapRequest, integratorJwt?: string): Promise<void>;
+  getSwap(swapId: string): Promise<SwapState>;
+  listSwaps(filter: SwapFilter): Promise<SwapListResponse>;
+  cancel(swapId: string, body: CancelRequest): Promise<void>;
+  revealClaim(swapId: string, body: RevealClaimRequest): Promise<void>;
+  revealPreimage(swapId: string, body: RevealPreimageRequest): Promise<void>;
 }
 
 /**
@@ -68,16 +60,20 @@ export interface ChainClient {
 }
 
 /**
- * Durable swap records, keyed by their `swap_id`, kept as the plain objects
- * given. Amounts in one are decimal strings and every integer a number,
- * and `load` hands them back the same way. `list` gives every stored
- * `swap_id` without reading the records, so one that fails to load stops
- * only its own swap. Must resolve promptly: the driver waits on each call
- * while it holds the swap's lock.
+ * Durable swap records, wanted by id and nothing else. Back it with anything
+ * that outlives the page, keeping each record as the object given: a future
+ * SDK can upgrade old records only if they kept their self-describing form.
+ * Must resolve promptly: the driver waits on each call while it holds the
+ * swap's lock.
  */
 export interface SwapStore {
-  save(record: unknown): Promise<void>;
-  load(swapId: string): Promise<unknown | undefined>;
+  /** Replaces any record already stored under the same `swapId`. */
+  save(record: SwapRecord): Promise<void>;
+  load(swapId: string): Promise<SwapRecord | undefined>;
+  /**
+   * Every stored `swapId`, without reading the records, so one that fails
+   * to load stops only its own swap.
+   */
   list(): Promise<string[]>;
 }
 
@@ -93,35 +89,48 @@ export interface Signals {
  */
 export interface Destinations {
   /** Where a swap-out on `chain` claims to; asked at creation. */
-  claimAddress(chain: string): string | Promise<string>;
+  claimAddress(chain: Chain): string | Promise<string>;
   /**
    * Where a swap-in on `chain` refunds to; asked once it has something
    * spendable under the script, and kept as its refund address once a refund
    * to it is out. An address of another network, or on Liquid one that is not
    * confidential, fails the refund, and the next pass asks again.
    */
-  refundAddress(chain: string): string | Promise<string>;
+  refundAddress(chain: Chain): string | Promise<string>;
 }
 
-/** A quote: one read of the server's terms, locked by `quote_id` until `expires_at`. Amounts in sats, as decimal strings. */
-export interface Quote {
-  source_chain: string | null;
-  source_asset_id: string | null;
-  dest_chain: string | null;
-  dest_asset_id: string | null;
-  receive_amount: string;
-  send_amount: string;
-  base_fee: string;
-  /** `send_amount - receive_amount - base_fee`. */
-  service_fee: string;
-  /** The whole spread, `send_amount - receive_amount`. */
-  fee: string;
-  quote_id: string;
-  /** Unix seconds. */
-  expires_at: number;
-  /** Swap-in: how long after creation the server waits for the deposit to confirm, in seconds. `swapIn` refuses it when the chain's `fundingTimeout` and `minConfs + 1` blocks outlast it. */
-  await_opening_tx: number | null;
+/**
+ * Your server, as the driver asks it to attribute swaps to you. A throw, a
+ * rejection, or no answer within `serverTimeout` fails the create or the
+ * quote that asked.
+ */
+export interface Integrator {
+  /**
+   * A JWT your server signs for `swap`, asked right before each create.
+   * Sign `swap` unchanged as the JWT's `swap` claim.
+   */
+  getJwt(swap: SwapClaim): string | Promise<string>;
+  /**
+   * The user's terms for a swap from `source` to `dest`, an end being
+   * Lightning when its chain is `null`; asked by each quote.
+   */
+  getTerms(
+    source: Chain | null,
+    dest: Chain | null,
+  ): IntegratorTerms | Promise<IntegratorTerms>;
 }
 
-/** The end a quote is pinned by: the amount to receive, or the amount to send, in sats. */
-export type TargetAmount = { receive: bigint } | { send: bigint };
+/**
+ * What a driver call failed with: an `Error` with a `code` to act on and a
+ * `message` to show. `retryable` means the chain or server was unreachable,
+ * or the server asked to slow down, and the next call sees the same world;
+ * anything else needs attention before acting again. It is no class, so tell
+ * one apart with `isDriverError`, not `instanceof`.
+ */
+export interface DriverError extends Error {
+  readonly name: "DriverError";
+  readonly code: DriverErrorCode;
+  readonly retryable: boolean;
+  /** The HTTP status the server answered with, `undefined` when the failure is not an answer from the server. */
+  readonly httpStatus: number | undefined;
+}

@@ -21,10 +21,6 @@ same. This page lists what differs.
 | Native | `run` is a future for tokio: `tokio::spawn(driver.run())`.                                                                                                                               |
 | wasm32 | [Interfaces](bring-your-own.mdx) carry no `Send` or `Sync` bounds, so an implementation is `#[async_trait(?Send)]`. `anyswap_sdk::driver::spawn` runs `run` on the browser's event loop. |
 
-Esplora requests time out after 30 seconds; `with_timeout` sets another. Esplora
-asks again when a read is answered 429, 500 or 503, or a broadcast 429: up to 6
-times, waiting from 256 ms and doubling. The timeout applies to each try.
-
 The script, transaction builders and typed swap views the driver runs on are
 public, in `script`, `transaction`, `swap_in` and `swap_out`, for a port or an
 audit.
@@ -37,15 +33,35 @@ audit.
 | Loading       | `await initializeWasm()` once, before any other call. A browser fetches the wasm from unpkg; pass its URL to `initializeWasm` to serve it yourself. Node reads it from `node_modules`. |
 | Amounts       | A quote target is a `bigint`. Amounts in quotes and records are decimal strings, so a JSON round trip keeps every bit.                                                                 |
 | Absent values | `null` in records and statuses, `undefined` from calls.                                                                                                                                |
-| Errors        | A driver call throws `DriverError`, with `code`, `retryable` and `httpStatus`. A call on `AnySwapClient` directly throws `AnySwapError`, with `code` and `status`.                     |
-| Esplora       | Requests time out after 30 seconds. `new BitcoinEsplora(url, fetch, { timeout, signal })` sets another timeout, and `signal` aborts every request for good.                            |
-| Signals       | `client.signals({ onConnectionChange })` reports when the WebSocket drops and when it is back.                                                                                         |
+| Names         | Methods, parameters, options and the driver's data are camelCase, such as `maxFeeRate` in a chain config and `sendAmount` in a quote. What the server sends and takes keeps the server's names, such as `quote_ttl` in an `InfoResponse`. A record saved with snake_case keys by an earlier release still loads. |
+| Builders      | `withChain`, `withConfig`, `SwapContext.withLiquid` and the other `with` methods take their object over and return the one to use: chain them, or assign the result. The object they were called on is gone: a call on it throws `Attempt to use a moved value`. |
+| Errors        | A driver call throws a `DriverError`, an `Error` with `code`, `retryable` and `httpStatus`. It is no class: `isDriverError(e)` tells it apart. A call on `AnySwapClient` directly throws `AnySwapError`, with `code` and `status`. |
+| Signals       | `new WebSocketSignals(client, { onConnectionChange })` reports when the WebSocket drops and when it is back.                                                                           |
 
-Aborting Esplora is safe at any time, but a SwapOut in `Claiming` needs the
-driver running until its claim confirms.
+## Kotlin and Swift
 
-Esplora asks again when a read is answered 429, 500 or 503, or a broadcast 429:
-up to 6 times, waiting from 256 ms and doubling. The timeout applies to each try.
+Bindings to the Rust driver for Kotlin and Swift are the
+[`anyswap-ffi`](https://crates.io/crates/anyswap-ffi) crate, generated with
+[UniFFI](https://mozilla.github.io/uniffi-rs/), Mozilla's bindings generator
+for Rust; its README shows how to build them. They take the TypeScript SDK's
+names, so this guide applies to them, and the doc comments in the generated
+code say where they differ.
+
+## Server client
+
+The server client, <Id rust="HttpClient" ts="AnySwapClient" />, is the same in
+both SDKs. A request times out after 30 seconds, and a client takes another
+from <Id rust="with_timeout" ts="new AnySwapClient(url, timeout)" />. The
+driver's own calls also stop at
+[<Id rust="server_timeout" ts="serverTimeout" />](configuration.mdx#driver).
+
+## Esplora
+
+`BitcoinEsplora` and `LiquidEsplora` are the same clients in both SDKs.
+Requests time out after 30 seconds, and
+<Id rust="with_timeout" ts="new BitcoinEsplora(url, timeout)" /> sets another.
+A read answered 429, 500 or 503, or a broadcast answered 429, is asked again up
+to 6 times, waiting from 256 ms and doubling. The timeout applies to each try.
 
 ## Browsers
 

@@ -14,7 +14,7 @@ user receives or what they send.
 <Rust>
 
 ```rust
-let target = TargetAmount::Receive(100_000); // or TargetAmount::Send(100_000)
+let target = TargetAmount::Receive(100_000); // or Send(100_000)
 let quote = driver.quote(Some(Chain::Bitcoin), None, target).await?;
 ```
 
@@ -23,25 +23,72 @@ let quote = driver.quote(Some(Chain::Bitcoin), None, target).await?;
 
 ```ts
 const target = { receive: 100_000n }; // or { send: 100_000n }
-const quote = await driver.quote({ chain: Chain.Bitcoin }, "lightning", target);
+const quote = await driver.quote("bitcoin", null, target);
 ```
 
 </Ts>
 </Code>
 
-| Field              | Meaning                                                                                                                |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| `receive_amount`   | what the user receives                                                                                                 |
-| `send_amount`      | what the user pays: `receive_amount` plus `fee`                                                                        |
-| `fee`              | `base_fee` plus `service_fee`                                                                                          |
-| `base_fee`         | the server's on-chain costs at the current fee rate                                                                    |
-| `service_fee`      | the proportional fee, plus any rounding                                                                                |
-| `expires_at`       | the last moment a swap can be created from it; after it, creating fails with [`QuoteExpired`](errors.mdx#failed-calls) |
-| `await_opening_tx` | SwapIn: how long the server waits for the deposit, in seconds                                                          |
+| Field                                              | Meaning                                                                                                               |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| <Id rust="receive_amount" ts="receiveAmount" />    | what the user receives; on a SwapOut, before <Id rust="claim_fee" ts="claimFee" />                                    |
+| <Id rust="send_amount" ts="sendAmount" />          | what the user pays: <Id rust="receive_amount" ts="receiveAmount" /> plus `fee`                                        |
+| `fee`                                              | <Id rust="base_fee" ts="baseFee" /> plus <Id rust="service_fee" ts="serviceFee" />                                    |
+| <Id rust="base_fee" ts="baseFee" />                | the server's on-chain costs at the current fee rate                                                                   |
+| <Id rust="service_fee" ts="serviceFee" />          | the proportional fee, plus any rounding                                                                               |
+| <Id rust="quote_id" ts="quoteId" />                | the server's terms, held for its `quote_ttl`; after it, creating fails with [`QuoteExpired`](errors.mdx#failed-calls) |
+| <Id rust="await_opening_tx" ts="awaitOpeningTx" /> | SwapIn: how long the server waits for the deposit, in seconds                                                         |
+| <Id rust="claim_fee_rate" ts="claimFeeRate" />     | SwapOut: the rate the user's claim pays, in sat/vB                                                                    |
+| <Id rust="claim_fee" ts="claimFee" />              | SwapOut: the claim's network fee at <Id rust="claim_fee_rate" ts="claimFeeRate" />                                    |
 
 Show the quote, and create the swap when the user accepts. The swap carries
-both amounts as quoted. A SwapOut's claim pays its own network fee out of
-`receive_amount`.
+both amounts as quoted. A SwapOut's claim pays <Id rust="claim_fee" ts="claimFee" />
+out of <Id rust="receive_amount" ts="receiveAmount" />, so the rest is what
+lands at the claim address. <Id rust="claim_fee" ts="claimFee" /> prices the
+usual claim with the server's key; when the server withholds it, the claim
+goes out by the preimage, which is larger and pays more at the same rate.
+Quoting a SwapOut reads the fee estimate from the chain, so it fails while the
+chain backend is unreachable.
+
+To price an amount as the user types it, without a server call each time,
+keep one <Id rust="get_info" ts="getInfo" /> answer and pass it to the
+function <Id rust="driver::quote" ts="quote" />, which needs no driver or
+wallet. A SwapOut quote takes the claim's fee rate too, such as the chain
+client's estimate. <Id rust="swap_out" ts="swapOut" /> caps it at the chain's
+<Id rust="max_fee_rate" ts="maxFeeRate" /> and refuses a quote without one.
+An [integrator's](enterprise.mdx) terms are the last argument of
+<Id rust="driver::quote" ts="quote" />.
+
+<Code>
+<Rust>
+
+```rust
+let info = client.get_info().await?;
+let rate = esplora.fee_rate(2).await?;
+let priced = driver::quote(
+    &info,
+    None,
+    Some(Chain::Bitcoin),
+    target,
+    Some(rate),
+    None,
+)?;
+```
+
+</Rust>
+<Ts>
+
+```ts
+const info = await client.getInfo();
+const rate = await esplora.getFeeRate(2);
+const priced = quote(info, null, "bitcoin", target, rate);
+```
+
+</Ts>
+</Code>
+
+Create the swap within the server's `quote_ttl` of that answer: after it,
+creating fails with [`QuoteExpired`](errors.mdx#failed-calls).
 
 ## SwapIn
 
@@ -53,7 +100,8 @@ Mint an invoice for the quote and create the swap with it:
 ```rust
 let swap = driver.swap_in(quote, bolt11, Some(refund_address)).await?;
 let record = swap.record().await?;
-println!("deposit {} to {}", record.send_amount, swap.address().await?);
+let address = swap.address().await?;
+println!("deposit {} to {address}", record.send_amount);
 ```
 
 </Rust>
@@ -61,19 +109,26 @@ println!("deposit {} to {}", record.send_amount, swap.address().await?);
 
 ```ts
 const swap = await driver.swapIn(quote, bolt11, refundAddress);
-const { send_amount } = await swap.record();
-console.log(`deposit ${send_amount} to ${await swap.address()}`);
+const { sendAmount } = await swap.record();
+console.log(`deposit ${sendAmount} to ${await swap.address()}`);
 ```
 
 </Ts>
 </Code>
 
-| Requirement                                                                                                                 | Otherwise                                                           |
-| --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
-| The invoice is for exactly `receive_amount`                                                                                 | creating the swap fails                                             |
-| The invoice outlives <Id rust="min_confs" ts="minConfs" /> + 1 blocks                                                       | creating the swap fails                                             |
-| The quote's `await_opening_tx` outlives <Id rust="funding_timeout" ts="fundingTimeout" /> by as many blocks                 | creating the swap fails                                             |
-| The user sends `send_amount` to the address as one output                                                                   | the output is a stray, refunded as [Refunds](refunds.mdx) describes |
+| Requirement                                                                                                                                 | Otherwise                                                           |
+| ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| The invoice is on the wallet's network                                                                                                      | creating the swap fails                                             |
+| The invoice is for exactly <Id rust="receive_amount" ts="receiveAmount" />                                                                  | creating the swap fails                                             |
+| The invoice outlives <Id rust="min_confs" ts="minConfs" /> + 1 blocks                                                                       | creating the swap fails                                             |
+| The quote's <Id rust="await_opening_tx" ts="awaitOpeningTx" /> outlives <Id rust="funding_timeout" ts="fundingTimeout" /> by as many blocks | creating the swap fails                                             |
+| The user sends <Id rust="send_amount" ts="sendAmount" /> to the address as one output                                                       | the output is a stray, refunded as [Refunds](refunds.mdx) describes |
+
+To check an invoice as the user enters it, pass it, the quote and the
+chain's config to the function <Id rust="driver::check_invoice" ts="checkInvoice" />.
+It runs the invoice checks above without creating the swap and returns every
+one the invoice fails, none when it passes, each an error whose
+[code](errors.mdx#failed-calls) names the check.
 
 The refund address is optional: without one, a refund waits for an address
 from [the destinations hook or a call](refunds.mdx#where-refunds-go).
@@ -106,18 +161,19 @@ console.log(`pay ${await swap.claimInvoice()}`);
 </Code>
 
 The user pays <Id rust="claim_invoice" ts="claimInvoice()" />, a hold invoice
-for `send_amount`. The payment stays pending while the server locks the funds
-on chain. Once they are deep enough, the driver releases the preimage, which
-lets the payment settle, and claims the funds to the claim address.
+for <Id rust="send_amount" ts="sendAmount" />. The payment stays pending while
+the server locks the funds on chain. Once they are deep enough, the driver
+releases the preimage, which lets the payment settle, and claims the funds to
+the claim address.
 
 Creating a SwapOut fails, and cancels it at the server, when the hold invoice
 expires later than <Id rust="funding_timeout" ts="fundingTimeout" /> from now.
 
-| The preimage waits while                                                      | Status                                              |
-| ----------------------------------------------------------------------------- | --------------------------------------------------- |
-| the funds have fewer than <Id rust="min_confs" ts="minConfs" /> confirmations | `Confirming`, with `confs` of `needed`              |
-| the fee estimate is above <Id rust="max_fee_rate" ts="maxFeeRate" />          | `Confirming`, with the estimate as `fee_rate_spike` |
-| a claim at the fee estimate would cost more than the funds can pay            | `Confirming`, with the estimate as `fee_rate_spike` |
+| The preimage waits while                                                      | Status                                                                            |
+| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| the funds have fewer than <Id rust="min_confs" ts="minConfs" /> confirmations | `Confirming`, with `confs` of `needed`                                            |
+| the fee estimate is above <Id rust="max_fee_rate" ts="maxFeeRate" />          | `Confirming`, with the estimate as <Id rust="fee_rate_spike" ts="feeRateSpike" /> |
+| a claim at the fee estimate would cost more than the funds can pay            | `Confirming`, with the estimate as <Id rust="fee_rate_spike" ts="feeRateSpike" /> |
 
 Once less than
 [<Id rust="claim_margin" ts="claimMargin" />](configuration.mdx#per-chain) of
@@ -130,27 +186,76 @@ after `Claiming`: if the driver was not running to claim, a dishonest server
 may have kept the payment as well, and only the payer's wallet shows how the
 invoice ended.
 
+### Speeding up a claim
+
+The claim pays the quote's <Id rust="claim_fee_rate" ts="claimFeeRate" />, so
+the user receives what was quoted. When fees rise while the claim is
+unconfirmed, `Claiming` carries <Id rust="fee_rate_spike" ts="feeRateSpike" />,
+the rate to bump to. A bump comes out of the user's funds, so show the claim's
+`fee` beside the new one from <Id rust="fee::claim_fee" ts="claimFee" /> and
+ask the user before paying it:
+
+<Code>
+<Rust>
+
+```rust
+if let Status::Claiming {
+    fee_rate_spike: Some(rate),
+    fee: Some(current),
+    ..
+} = swap.status().await?
+    && let Some(new) = fee::claim_fee(chain, rate)
+    && user_accepts(current, new).await
+{
+    swap.bump(rate).await?;
+}
+```
+
+</Rust>
+<Ts>
+
+```ts
+const status = await swap.status();
+if (
+  status.status === "Claiming" &&
+  status.feeRateSpike !== undefined &&
+  status.fee !== null
+) {
+  const rate = status.feeRateSpike;
+  if (await userAccepts(BigInt(status.fee), claimFee(chain, rate))) {
+    await swap.bump(rate);
+  }
+}
+```
+
+</Ts>
+</Code>
+
+The next pass replaces the claim with one at the new rate. Without a bump the
+claim still confirms, later; a refused bump fails with
+[`NotBumpable`](errors.mdx#failed-calls).
+
 ## Statuses
 
 `swap.status()` returns where the swap stands:
 
-| Status       | Flow    | The swap                                  | Fields                                                                                                     |
-| ------------ | ------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `Restoring`  | both    | was restored and is not read yet          |                                                                                                            |
-| `Funding`    | both    | has nothing confirmed on chain yet        | `expires_at`, the time to pay by; `cancel_sent` once the driver asked the server to cancel; `pending`      |
-| `Confirming` | both    | is on chain, confirming                   | `txid`, `confs` of `needed`; SwapOut: `fee_rate_spike` while fees hold the preimage, beside `max_fee_rate` |
-| `Claiming`   | SwapOut | has released its preimage and is claiming | `opening`; `claim`, `confs` and `fee` once the claim is broadcast                                          |
-| `Completed`  | both    | is paid out                               | `opening`, `payout`; SwapOut: `fee`, what the claim paid                                                   |
-| `Canceled`   | both    | did not happen, for `reason`              | `opening`, when the server's CSV refund takes it                                                           |
+| Status       | Flow    | The swap                                  | Fields                                                                                                                                                               |
+| ------------ | ------- | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Restoring`  | both    | was restored and is not read yet          |                                                                                                                                                                      |
+| `Funding`    | both    | has nothing confirmed on chain yet        | <Id rust="expires_at" ts="expiresAt" />, the time to pay by; <Id rust="cancel_sent" ts="cancelSent" /> once the driver asked the server to cancel; `pending`         |
+| `Confirming` | both    | is on chain, confirming                   | `txid`, `confs` of `needed`; SwapOut: <Id rust="fee_rate_spike" ts="feeRateSpike" /> while fees hold the preimage, beside <Id rust="max_fee_rate" ts="maxFeeRate" /> |
+| `Claiming`   | SwapOut | has released its preimage and is claiming | `opening`; `claim`, `confs`, `fee` and <Id rust="fee_rate" ts="feeRate" /> once the claim is broadcast; <Id rust="fee_rate_spike" ts="feeRateSpike" /> to [speed it up](#speeding-up-a-claim) |
+| `Completed`  | both    | is paid out                               | `opening`, `payout`; SwapOut: `fee`, what the claim paid                                                                                                             |
+| `Canceled`   | both    | did not happen, for `reason`              | `opening`, when the server's CSV refund takes it                                                                                                                     |
 
-On a SwapIn, `expires_at` is <Id rust="funding_timeout" ts="fundingTimeout" />
+On a SwapIn, <Id rust="expires_at" ts="expiresAt" /> is <Id rust="funding_timeout" ts="fundingTimeout" />
 after creation, or if sooner, <Id rust="min_confs" ts="minConfs" /> + 1 blocks
 before the claim invoice expires. On a SwapOut it is the hold invoice's expiry.
 Past it, the driver asks the server to cancel and keeps watching. On a SwapIn
 it asks once two passes in a row have seen nothing under the script.
 
 `pending` is set while a payment waits in the mempool: show that one was seen.
-It holds off the cancel past `expires_at`.
+It holds off the cancel past <Id rust="expires_at" ts="expiresAt" />.
 
 A reorg several blocks deep can take a swap back to `Funding` until its opening
 confirms again.
@@ -161,20 +266,20 @@ whose payout is the server's.
 
 A `Canceled` swap says why in `reason`:
 
-| Reason              | Flow    | Meaning                                                                                                                                                                                                       |
-| ------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ServerCanceled`    | both    | The server gave the swap up, with its [`error_type`](errors.mdx#canceled-swaps) and `cancel_message`. [`UserCanceled`](errors.mdx#canceled-swaps) is any cancel the driver sent; `cancel_message` says whose. |
-| `CsvMatured`        | SwapIn  | The deposit's CSV matured with no word from the server.                                                                                                                                                       |
-| `ServerRefunded`    | SwapOut | The server's CSV refund took the funds.                                                                                                                                                                       |
-| `ClaimWindowClosed` | SwapOut | The CSV ran short before the preimage went out. The payment fails back once the server's CSV refund confirms, from block `at` at the earliest.                                                                |
+| Reason              | Flow    | Meaning                                                                                                                                                                                                                                                                                                |
+| ------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ServerCanceled`    | both    | The server gave the swap up, with its [<Id rust="error_type" ts="errorType" />](errors.mdx#canceled-swaps) and <Id rust="cancel_message" ts="cancelMessage" />. [`UserCanceled`](errors.mdx#canceled-swaps) is any cancel the driver sent; <Id rust="cancel_message" ts="cancelMessage" /> says whose. |
+| `CsvMatured`        | SwapIn  | The deposit's CSV matured with no word from the server.                                                                                                                                                                                                                                                |
+| `ServerRefunded`    | SwapOut | The server's CSV refund took the funds.                                                                                                                                                                                                                                                                |
+| `ClaimWindowClosed` | SwapOut | The CSV ran short before the preimage went out. The payment fails back once the server's CSV refund confirms, from block `at` at the earliest.                                                                                                                                                         |
 
 `Completed` and `Canceled` are terminal: the deal is settled. A SwapIn's
 [`funds`](refunds.mdx) can still move after it.
 
-The record's `server_status` is the server's own label from the last time the
-driver reached it. Show it, so a swap waiting on the server says so. The driver
-never acts on it, and a [server error](driving.mdx#errors) says when it may be
-out of date.
+The record's <Id rust="server_status" ts="serverStatus" /> is the server's own
+label from the last time the driver reached it. Show it, so a swap waiting on
+the server says so. The driver never acts on it, and a
+[server error](driving.mdx#errors) says when it may be out of date.
 
 ### SwapIn
 

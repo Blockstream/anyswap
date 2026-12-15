@@ -25,9 +25,11 @@ use anyswap_sdk::{
 const NETWORK: SwapNetwork = SwapNetwork::Mainnet;
 
 let (wallet, mnemonic) = Wallet::generate(NETWORK)?;
-let client = HttpClient::new("https://anyswap.example.com", Some(&wallet))?;
+let client =
+    HttpClient::new("https://anyswap.example.com", Some(&wallet))?;
 
-let driver = Driver::new(SwapContext::new(wallet), client.clone(), MemoryStore::default())
+let ctx = SwapContext::new(wallet);
+let driver = Driver::new(ctx, client.clone(), MemoryStore::default())
     .with_chain(
         Chain::Bitcoin,
         BitcoinEsplora::new("https://esplora.example.com/api")?,
@@ -43,27 +45,32 @@ let driver = Driver::new(SwapContext::new(wallet), client.clone(), MemoryStore::
 import {
   initializeWasm,
   AnySwapClient,
-  Chain,
+  BitcoinEsplora,
   Driver,
   MemoryStore,
   SwapContext,
-  SwapNetwork,
   Wallet,
+  WebSocketSignals,
   generateMnemonic,
+  type SwapNetwork,
 } from "@blockstream/anyswap-sdk";
-import { BitcoinEsplora } from "@blockstream/anyswap-sdk/esplora";
 
 await initializeWasm();
 
-const NETWORK = SwapNetwork.Mainnet;
+const NETWORK: SwapNetwork = "mainnet";
 
 const mnemonic = generateMnemonic(24);
 const wallet = Wallet.fromMnemonic(mnemonic, NETWORK);
-const client = new AnySwapClient("https://anyswap.example.com", { wallet });
+const client = new AnySwapClient("https://anyswap.example.com")
+  .withWallet(wallet);
 
-const driver = new Driver(new SwapContext(wallet), client, new MemoryStore())
-  .withChain(Chain.Bitcoin, new BitcoinEsplora("https://esplora.example.com/api"))
-  .withSignals(client.signals());
+const ctx = new SwapContext(wallet);
+const driver = new Driver(ctx, client, new MemoryStore())
+  .withChain(
+    "bitcoin",
+    new BitcoinEsplora("https://esplora.example.com/api"),
+  )
+  .withSignals(new WebSocketSignals(client));
 ```
 
 </Ts>
@@ -90,22 +97,31 @@ The client, the Esplora, the store and the signals can each be
 let quote = driver
     .quote(None, Some(Chain::Bitcoin), TargetAmount::Receive(50_000))
     .await?;
-println!("pay {}, receive {}", quote.send_amount, quote.receive_amount);
+let claim_fee = quote.claim_fee.unwrap_or_default();
+let lands = quote.receive_amount - claim_fee;
+println!("pay {}, receive {lands}", quote.send_amount);
 ```
 
 </Rust>
 <Ts>
 
 ```ts
-const quote = await driver.quote("lightning", { chain: Chain.Bitcoin }, { receive: 50_000n });
-console.log(`pay ${quote.send_amount}, receive ${quote.receive_amount}`);
+const quote = await driver.quote(null, "bitcoin", {
+  receive: 50_000n,
+});
+const claimFee = BigInt(quote.claimFee ?? 0);
+const lands = BigInt(quote.receiveAmount) - claimFee;
+console.log(`pay ${quote.sendAmount}, receive ${lands}`);
 ```
 
 </Ts>
 </Code>
 
-The quote is the price the user accepts: `send_amount` is `receive_amount`
-plus the fees, and it holds until `expires_at`.
+The quote is the price the user accepts: <Id rust="send_amount" ts="sendAmount" />
+is <Id rust="receive_amount" ts="receiveAmount" /> plus the fees, and it holds
+for the server's `quote_ttl`. On a SwapOut the user's own claim pays the
+quote's <Id rust="claim_fee" ts="claimFee" /> out of the amount received, so
+show what lands.
 
 ## 3. Create the swap
 
@@ -140,9 +156,10 @@ until the funds are locked on chain for the user.
 let mut updates = driver.subscribe();
 tokio::spawn(driver.run());
 while let Some(swap) = updates.next().await {
+    let id = swap.swap_id();
     match swap.error() {
-        Some(error) => eprintln!("{} error: {error}", swap.swap_id()),
-        None => println!("{} {:?}", swap.swap_id(), swap.status().await?),
+        Some(error) => eprintln!("{id} error: {error}"),
+        None => println!("{id} {:?}", swap.status().await?),
     }
 }
 ```
@@ -154,8 +171,11 @@ while let Some(swap) = updates.next().await {
 const updates = driver.subscribe();
 driver.run();
 for await (const swap of updates) {
-  if (swap.error) console.error(`${swap.swapId} error: ${swap.error.message}`);
-  else console.log(swap.swapId, await swap.status());
+  if (swap.error) {
+    console.error(`${swap.swapId} error: ${swap.error.message}`);
+  } else {
+    console.log(swap.swapId, await swap.status());
+  }
 }
 ```
 

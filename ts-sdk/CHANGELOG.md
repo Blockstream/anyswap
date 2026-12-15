@@ -1,5 +1,125 @@
 # Changelog
 
+## [1.15.0]
+
+- **Breaking:** `CreateSwapRequest.webhook`, `SwapWebhook`, `SwapInWebhook`,
+  `SwapOutWebhook`, `InfoResponse.webhook` and `WebhookInfo` are removed, since
+  a swap can no longer register a webhook.
+- **Breaking:** A SwapOut's claim pays the quote's new `claimFeeRate`
+  instead of following the fee estimate, and `claimFee` is its usual cost.
+  Quoting a SwapOut fails while the chain backend is unreachable, and
+  `swapOut` caps `claimFeeRate` at the chain's `maxFeeRate` and refuses a
+  quote without it with the new `InvalidQuote` code.
+- **Breaking:** The driver's data is camelCase, such as `quote.sendAmount`,
+  `record.serverStatus` and a `Funding` status's `expiresAt`, while what the
+  server sends and takes, such as an `InfoResponse`, keeps the server's names.
+  A store gets records with camelCase keys and still loads one saved with
+  snake_case keys.
+- **Breaking:** `DriverError` is an `Error` with `code`, `retryable` and
+  `httpStatus`, and no longer a class, so `instanceof DriverError` does not
+  compile: `isDriverError(e)` tells one apart and narrows it. An uncaught one
+  prints its message and stack.
+- **Breaking:** The driver's types, such as `SwapRecord`, `DriverStatus`,
+  `Quote` and `Fund`, are declared from the Rust SDK's. A field an older
+  record may lack is optional, such as `SwapRecord.funds` and the `fee` of a
+  status; `Endpoint.chain`, `Quote.sourceChain` and `Quote.destChain` are
+  `"bitcoin" | "liquid"`; and `ServerCancel.errorType` is a `string`.
+- **Breaking:** The SDK is the Rust SDK compiled to wasm: `AnySwapClient`,
+  `BitcoinEsplora`, `LiquidEsplora`, `Wallet`, `SwapContext` and `Driver` are
+  its classes, and every type is declared from its Rust one. The
+  `@blockstream/anyswap-sdk/esplora` entry point is gone, since the package
+  exports the Esplora clients.
+- **Breaking:** `Chain`, `SwapNetwork`, `SwapType` and `ErrorCode` are string
+  unions instead of enums, so `Chain.Bitcoin` is `"bitcoin"` and
+  `SwapNetwork.Regtest` is `"regtest"`.
+- **Breaking:** `new AnySwapClient(url, timeout)` signs nothing, and
+  `withWallet(wallet)` returns a client that does. The `fetchFn` option is
+  gone: a request times out after `timeout` seconds, 30 without one.
+  `getSwaps` gives way to `listSwaps`, and `subscribe` and `signals` to
+  `new WebSocketSignals(client, { onConnectionChange })`.
+- **Breaking:** `AnySwapError` is an `Error` with `status` and `code`, no
+  longer a class with `detail`: `isAnySwapError(e)` tells one apart.
+- **Breaking:** `BitcoinEsplora` and `LiquidEsplora` take a URL and a timeout
+  in seconds, with no `fetch` or abort signal.
+- **Breaking:** `withChain`, `withConfig` and the other `with` methods take the
+  driver over and return the one to use, so chain them or assign the result.
+- **Breaking:** `Driver.quote` takes each end's chain, `null` for Lightning,
+  as in `quote(null, "bitcoin", target)`.
+- **Breaking:** `new SwapContext(wallet).withLiquid(genesisHash, policyAsset)`
+  replaces `new SwapContext(wallet, { genesisHash, policyAsset })`, and
+  `LiquidParams` is gone.
+- **Breaking:** `swapAmounts`, `validateInvoice`, `destAsset`, `NATIVE_ASSET`,
+  `SwapEndpoint`, `SwapInStatus`, `SwapOutStatus`, `SwapStatus`,
+  `SwapErrorCode`, `OutPoint` and `ApiError` are removed: a quote carries the
+  fees, the function `quote` quotes from a `getInfo` answer you keep, as
+  `swapAmounts` priced one, the function `checkInvoice` replaces
+  `validateInvoice` and returns every check the invoice fails, each a
+  `DriverError` whose code names it, and `DriverStatus` and `SwapState` type a
+  swap's status.
+- **Breaking:** A `ServerClient` of your own is typed by the API's types, such
+  as `getInfo(): Promise<InfoResponse>`.
+- **Breaking:** `AnySwapClient.listSwaps` takes a `SwapFilter`, without
+  `user_id` and with arrays of statuses and cancel reasons, and the driver
+  calls a `ServerClient`'s `listSwaps` with one.
+- **Breaking:** `Quote.expiresAt` is removed: the server refuses a quote older
+  than its `quote_ttl`, as a `DriverError` with code `QuoteExpired`.
+- **Breaking:** A record written by SDK 1.2.0 no longer loads, where it loaded
+  but could not be driven since 1.3.0. Finish such swaps with SDK 1.2.0.
+- **Breaking:** `Driver.swapIn` throws a `DriverError` with code
+  `InvoiceUnreadable`, `InvoiceNetwork`, `InvoiceAmount` or `InvoiceExpiry`
+  for an invoice it refuses, instead of `Refused`.
+- `CreateSwapRequest` gains an optional `integrator_id`.
+- `ErrorCode` and `DriverErrorCode` gain `InvalidIntegratorJwt`, the
+  server's refusal of an integrator ID without a valid integrator JWT, and
+  `DriverErrorCode` gains `Integrator`, a failure of `Integrator.getJwt` or
+  `Integrator.getTerms`.
+- `Quote` gains `servicePpm`, the price it used.
+- `Driver.withIntegrator` attributes every swap the driver creates to the
+  integrator it names, with a JWT an `Integrator` signs for each
+  `SwapClaim`, and `Driver.quote` prices on the terms
+  `Integrator.getTerms` gives. `quote` takes those terms too. `IntegratorTerms`
+  keeps the snake_case names its server sends, as `SwapClaim` does.
+- `ServerClient.createSwap` and `AnySwapClient.createSwap` take the
+  integrator's JWT. A `ServerClient` of your own sends it in the
+  `X-Anyswap-Integrator-Jwt` header, or the server refuses attributed swaps.
+- `addressHistory` on `BitcoinEsplora` and `LiquidEsplora` reads the mempool
+  apart from the chain, so an Esplora that fills its first history page with
+  unconfirmed transactions, as mempool's electrs does, no longer hides
+  confirmed ones.
+- `SwapHandle.bump` raises the rate of a SwapOut's claim, and a refused bump
+  fails with the new `NotBumpable` code. `Claiming` carries `feeRate` and
+  `feeRateSpike`, the rate to offer, and the new function `claimFee` prices a
+  claim at a rate.
+- `swapFee` gives a swap's fee, and `Wallet.signRequest` signs a request with
+  the wallet's identity key.
+- `@blockstream/anyswap-wasm` exports the Rust SDK's server client, Esplora
+  clients and memory store as `AnySwapClient`, `BitcoinEsplora`,
+  `LiquidEsplora` and `MemoryStore`, with `isAnySwapError`, and declares the
+  API's types.
+- A record's `funds`, `endedAt`, `serverStatus` and `serverCancel`, and a
+  quote's `awaitOpeningTx`, are always set, so their types are no longer
+  optional.
+- `BitcoinEsplora` and `LiquidEsplora` skip the browser's HTTP cache, which
+  could hide a SwapOut's claim from the driver's next pass and fail it with
+  the rebuilt claim refused.
+- `refund` returns the refund's txid once the refund is out, even when the
+  pass's message to the server fails.
+- `run` keeps watching an ended SwapIn while a payment to it waits in the
+  mempool: `endedAt` is set only once none does, so a deposit still
+  unconfirmed when the swap ended is seen confirm.
+- A SwapIn fund paid by a coinbase transaction is `Locked` until it is 100
+  blocks deep, where it showed `Refundable` as soon as the server's key was
+  out.
+- A pass fails when it cannot read the spend of a fund in our unconfirmed
+  refund, where it showed that fund as `Refundable`.
+- Quoting works on a server of the SDK's minor version or later, instead of
+  only the SDK's own minor version.
+- A server refusing the SDK's version, and a quote on a server of an earlier
+  minor version, fail with the new code `UnsupportedVersion`, instead of
+  `BadRequest` and `Refused`.
+- `IntegratorPolicyResponse` types the body of `GET /v1/integrator`, an
+  integrator's policy, for its server.
+
 ## [1.14.0]
 
 No changes.

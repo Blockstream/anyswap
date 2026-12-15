@@ -14,17 +14,17 @@ differs in three places.
 
 ```rust
 let genesis_hash = liquid_esplora.get_block_hash(0).await?;
-let ctx = SwapContext::new(wallet).with_liquid(&genesis_hash.to_string(), POLICY_ASSET)?;
+let ctx = SwapContext::new(wallet)
+    .with_liquid(&genesis_hash.to_string(), POLICY_ASSET)?;
 ```
 
 </Rust>
 <Ts>
 
 ```ts
-const ctx = new SwapContext(wallet, {
-  genesisHash: await liquidEsplora.getBlockHash(0),
-  policyAsset: POLICY_ASSET,
-});
+const genesisHash = await liquidEsplora.getBlockHash(0);
+const ctx = new SwapContext(wallet)
+  .withLiquid(genesisHash, POLICY_ASSET);
 ```
 
 </Ts>
@@ -47,14 +47,18 @@ A context without these values serves Bitcoin swaps only.
 <Rust>
 
 ```rust
-let driver = driver.with_chain(Chain::Liquid, liquid_esplora, ChainConfig::liquid())?;
+let driver = driver.with_chain(
+    Chain::Liquid,
+    liquid_esplora,
+    ChainConfig::liquid(),
+)?;
 ```
 
 </Rust>
 <Ts>
 
 ```ts
-driver.withChain(Chain.Liquid, liquidEsplora);
+driver = driver.withChain("liquid", liquidEsplora);
 ```
 
 </Ts>

@@ -1,114 +1,133 @@
 /**
- * AnySwap SDK for atomic swaps between Lightning and on-chain Bitcoin (or Liquid).
+ * AnySwap SDK for swaps between Lightning and on-chain Bitcoin or Liquid: the
+ * Rust SDK compiled to wasm, with its types declared from the Rust ones.
+ * `await initializeWasm()` once before using anything else.
  *
- * The SDK communicates with an AnySwap HTTP server to coordinate swap-in (on-chain to
- * Lightning) and swap-out (Lightning to on-chain) operations. The server acts as the
- * responder; the user always initiates.
- *
- * The main entry points are:
- *
- * - {@link Driver} - runs every swap: creates it, funds or pays it, claims or
+ * - {@link Driver} runs every swap: creates it, funds or pays it, claims or
  *   refunds it, and keeps its record in a {@link SwapStore}.
- * - {@link AnySwapClient} - client for the server, the driver's {@link ServerClient}.
- * - {@link Wallet} - BIP39/BIP32 HD wallet for deriving swap keys from a mnemonic.
- * - {@link SwapContext} - the wallet plus chain parameters, built once and given
- *   to the driver. Liquid swaps need its Liquid parameters.
- * - {@link Esplora} - blockchain clients, the driver's {@link ChainClient}s;
- *   replaceable if you have your own.
+ * - {@link AnySwapClient} is the server client, the driver's
+ *   {@link ServerClient}, and {@link WebSocketSignals} its push channel.
+ * - {@link BitcoinEsplora} and {@link LiquidEsplora} are the driver's
+ *   {@link ChainClient}s.
+ * - {@link Wallet} derives every swap's keys from a mnemonic, and
+ *   {@link SwapContext} holds it with the Liquid parameters.
  *
- * The claim and refund builders under the driver are public in the Rust
- * `anyswap-sdk` crate.
+ * Each of the driver's clients and its store can be an object of your own
+ * with the same methods instead.
  *
  * @packageDocumentation
  */
 
-export { AnySwapClient, AnySwapError } from "./api";
-export type {
-  AnySwapClientOptions,
-  GetSwapsParams,
-  SwapSignals,
-  SubscribeOptions,
-  Subscription,
-} from "./api";
-export { initializeWasm, isWasmInitialized } from "./wasm";
-export type { InitInput } from "./wasm";
+import {
+  Updates,
+  isAnySwapError as anySwapErrorIn,
+  isDriverError as driverErrorIn,
+  type AnySwapError,
+  type DriverError,
+} from "@blockstream/anyswap-wasm";
 
-export { Wallet } from "./wallet";
-export { SwapContext } from "./context";
-export type { LiquidParams } from "./context";
+import { isWasmInitialized } from "./wasm";
+
 export {
+  AnySwapClient,
+  BitcoinEsplora,
   Driver,
-  DriverError,
+  LiquidEsplora,
   MemoryStore,
+  RestoreFailure,
+  RestoreReport,
+  SwapContext,
   SwapHandle,
   Updates,
-} from "./driver";
+  Wallet,
+  amountMsatFromInvoice,
+  checkInvoice,
+  claimFee,
+  expiryAtFromInvoice,
+  generateMnemonic,
+  networkFromInvoice,
+  newSwapId,
+  paymentHashFromInvoice,
+  protocolVersion,
+  quote,
+  swapFee,
+  validateMnemonic,
+} from "@blockstream/anyswap-wasm";
 export type {
-  Cancellation,
+  AnySwapError,
+  AssetPolicyResponse,
   CancelReason,
+  CancelRequest,
+  Cancellation,
+  Chain,
   ChainClient,
   ChainConfig,
+  ChainPolicyResponse,
+  CreateSwapRequest,
   Destinations,
   DriverConfig,
+  DriverError,
   DriverErrorCode,
-  DriverStatus,
+  Status as DriverStatus,
   Endpoint,
+  ErrorCode,
+  ErrorResponse,
+  FeeEstimate,
   Fund,
   FundState,
   Height,
+  History,
+  HistoryTx,
+  InfoResponse,
+  InitInput,
+  Integrator,
+  IntegratorPolicyResponse,
+  IntegratorTerms,
+  LightningPolicyResponse,
+  Outpoint,
+  Pagination,
+  Policy,
+  PublicKey,
   Quote,
-  RestoreReport,
+  RevealClaimRequest,
+  RevealPreimageRequest,
   RunState,
+  SecretKey,
   Sent,
   ServerCancel,
   ServerClient,
   Signals,
-  SwapRecord,
-  SwapStore,
-  Timestamp,
-} from "./driver";
-
-export {
-  generateMnemonic,
-  validateMnemonic,
-  validateInvoice,
-  paymentHashFromInvoice,
-  amountMsatFromInvoice,
-  expiryAtFromInvoice,
-  networkFromInvoice,
-  newSwapId,
-  protocolVersion,
-  swapAmounts,
-  destAsset,
-} from "./utils";
-
-export { SwapType, SwapNetwork, Chain, ErrorCode, NATIVE_ASSET } from "./types";
-export type {
-  SwapInStatus,
-  SwapOutStatus,
-  SwapStatus,
-  SwapErrorCode,
-  OutPoint,
-  SwapEndpoint,
-  CreateSwapRequest,
-  SwapWebhook,
-  SwapInWebhook,
-  SwapOutWebhook,
-  SwapState,
-  InfoResponse,
-  WebhookInfo,
-  Policy,
-  AssetPolicyResponse,
-  ChainPolicyResponse,
-  LightningPolicyResponse,
-  TimeoutResponse,
-  FeeEstimate,
+  SwapFilter,
   SwapListResponse,
-  SwapListQuery,
-  Pagination,
-  CancelRequest,
-  RevealClaimRequest,
-  RevealPreimageRequest,
+  SwapClaim,
+  SwapNetwork,
+  SwapRecord,
+  SwapState,
   SwapStateUpdate,
-  ApiError,
-} from "./types";
+  SwapStore,
+  SwapType,
+  TargetAmount,
+  TimeoutResponse,
+  Timestamp,
+  Uuid,
+} from "@blockstream/anyswap-wasm";
+export { WebSocketSignals, type WebSocketSignalsOptions } from "./signals";
+export { initializeWasm, isWasmInitialized } from "./wasm";
+
+// wasm-bindgen cannot key a method by a symbol; the bindings declare it.
+Updates.prototype[Symbol.asyncIterator] = async function* (this: Updates) {
+  for (let swap = await this.next(); swap; swap = await this.next()) {
+    yield swap;
+  }
+};
+
+/** Whether `e` is a {@link DriverError}; narrows it in a `catch`. */
+export function isDriverError(e: unknown): e is DriverError {
+  // Nothing throws one before the wasm is up, and the check runs in it.
+  return isWasmInitialized() && driverErrorIn(e);
+}
+
+/** Whether `e` is an {@link AnySwapError}; narrows it in a `catch`. */
+export function isAnySwapError(e: unknown): e is AnySwapError {
+  return isWasmInitialized() && anySwapErrorIn(e);
+}

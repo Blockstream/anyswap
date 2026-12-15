@@ -7,7 +7,8 @@ pub struct Config {
     /// The longest a loop waits between passes without a server notification.
     pub poll_interval: Duration,
     /// How long a call to the server may go unanswered before it fails as a
-    /// transport error.
+    /// transport error, and a call to the integrator before it fails as an
+    /// integrator error.
     pub server_timeout: Duration,
     /// The target every fee estimate is read at, in blocks.
     pub fee_conf_target: u32,
@@ -45,7 +46,8 @@ pub struct ChainConfig {
     /// The depth that opens the SwapOut release gate, and the depth a spend
     /// reaches before it closes a swap. At least 1.
     pub min_confs: u32,
-    /// How much CSV must remain when the preimage goes out.
+    /// How much CSV must remain when the preimage goes out. Once less is
+    /// left, the claim pays the estimate where it is above the quoted rate.
     pub claim_margin: u32,
     /// The longest CSV accepted on a deposit of our own.
     pub max_refund_csv: u32,

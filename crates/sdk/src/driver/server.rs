@@ -5,13 +5,13 @@ use std::{sync::Arc, time::Duration};
 
 use anyswap_core::api::{
     CancelRequest, CreateSwapRequest, InfoResponse, RevealClaimRequest, RevealPreimageRequest,
-    SwapListQuery, SwapListResponse, SwapState,
+    SwapListResponse, SwapState,
 };
 use async_trait::async_trait;
 use uuid::Uuid;
 
 use super::rt::{MaybeSend, MaybeSync, Timeout};
-use crate::client::{ClientError, HttpClient};
+use crate::client::{ClientError, HttpClient, SwapFilter};
 
 impl Timeout for ClientError {
     fn timeout(limit: Duration) -> Self {
@@ -26,9 +26,16 @@ impl Timeout for ClientError {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait ServerClient: MaybeSend + MaybeSync {
     async fn get_info(&self) -> Result<InfoResponse, ClientError>;
-    async fn create_swap(&self, req: &CreateSwapRequest) -> Result<(), ClientError>;
+    /// Sends `integrator_jwt`, when there is one, in
+    /// `X-Anyswap-Integrator-Jwt`.
+    async fn create_swap(
+        &self,
+        req: &CreateSwapRequest,
+        integrator_jwt: Option<&str>,
+    ) -> Result<(), ClientError>;
     async fn get_swap(&self, swap_id: Uuid) -> Result<SwapState, ClientError>;
-    async fn list_swaps(&self, query: &SwapListQuery) -> Result<SwapListResponse, ClientError>;
+    /// One page of the swaps of the wallet that signs the calls.
+    async fn list_swaps(&self, filter: &SwapFilter) -> Result<SwapListResponse, ClientError>;
     async fn cancel(&self, swap_id: Uuid, req: &CancelRequest) -> Result<(), ClientError>;
     async fn reveal_claim(
         &self,
@@ -49,16 +56,20 @@ impl<C: ServerClient + ?Sized> ServerClient for Arc<C> {
         (**self).get_info().await
     }
 
-    async fn create_swap(&self, req: &CreateSwapRequest) -> Result<(), ClientError> {
-        (**self).create_swap(req).await
+    async fn create_swap(
+        &self,
+        req: &CreateSwapRequest,
+        integrator_jwt: Option<&str>,
+    ) -> Result<(), ClientError> {
+        (**self).create_swap(req, integrator_jwt).await
     }
 
     async fn get_swap(&self, swap_id: Uuid) -> Result<SwapState, ClientError> {
         (**self).get_swap(swap_id).await
     }
 
-    async fn list_swaps(&self, query: &SwapListQuery) -> Result<SwapListResponse, ClientError> {
-        (**self).list_swaps(query).await
+    async fn list_swaps(&self, filter: &SwapFilter) -> Result<SwapListResponse, ClientError> {
+        (**self).list_swaps(filter).await
     }
 
     async fn cancel(&self, swap_id: Uuid, req: &CancelRequest) -> Result<(), ClientError> {
@@ -89,16 +100,20 @@ impl ServerClient for HttpClient {
         HttpClient::get_info(self).await
     }
 
-    async fn create_swap(&self, req: &CreateSwapRequest) -> Result<(), ClientError> {
-        HttpClient::create_swap(self, req).await
+    async fn create_swap(
+        &self,
+        req: &CreateSwapRequest,
+        integrator_jwt: Option<&str>,
+    ) -> Result<(), ClientError> {
+        HttpClient::create_swap(self, req, integrator_jwt).await
     }
 
     async fn get_swap(&self, swap_id: Uuid) -> Result<SwapState, ClientError> {
         HttpClient::get_swap(self, swap_id).await
     }
 
-    async fn list_swaps(&self, query: &SwapListQuery) -> Result<SwapListResponse, ClientError> {
-        HttpClient::list_swaps(self, query).await
+    async fn list_swaps(&self, filter: &SwapFilter) -> Result<SwapListResponse, ClientError> {
+        HttpClient::list_swaps(self, filter).await
     }
 
     async fn cancel(&self, swap_id: Uuid, req: &CancelRequest) -> Result<(), ClientError> {

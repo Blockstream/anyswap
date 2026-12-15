@@ -13,8 +13,8 @@ use anyswap_sdk::{
     },
     context::SwapContext,
     driver::{
-        ChainConfig, Clock, Config, Driver, DriverError, Handle, Height, MemoryStore, Status,
-        TargetAmount, Timestamp,
+        ChainConfig, Clock, Config, Driver, DriverError, Handle, Height, MemoryStore, Quote,
+        Status, SwapRecord, SwapStore, TargetAmount, Timestamp,
     },
     types::{Chain, SwapNetwork},
     wallet::Wallet,
@@ -26,7 +26,7 @@ use uuid::Uuid;
 pub use self::{
     chain::FakeChain,
     lightning::Lightning,
-    server::{Behavior, FakeServer, Reach},
+    server::{Behavior, FakeServer, MAX_AMOUNT, MIN_AMOUNT, Reach, SERVICE_PPM},
 };
 
 pub const EPOCH: Timestamp = 1_700_000_000;
@@ -137,15 +137,23 @@ impl World {
 
     /// Creates a SwapOut as `swap_out` does.
     pub async fn try_swap_out(&self, receive_amount: u64) -> Result<Handle<Wallet>, DriverError> {
-        let quote = self
-            .driver
+        let quote = self.quote_swap_out(receive_amount).await.unwrap();
+        self.swap_out_from(quote).await
+    }
+
+    /// A quote for a SwapOut of `receive_amount` to Bitcoin.
+    pub async fn quote_swap_out(&self, receive_amount: u64) -> Result<Quote, DriverError> {
+        self.driver
             .quote(
                 None,
                 Some(Chain::Bitcoin),
                 TargetAmount::Receive(receive_amount),
             )
             .await
-            .unwrap();
+    }
+
+    /// Creates a SwapOut from `quote` claiming to `user_address()`.
+    pub async fn swap_out_from(&self, quote: Quote) -> Result<Handle<Wallet>, DriverError> {
         self.driver.swap_out(quote, Some(user_address())).await
     }
 
@@ -182,6 +190,11 @@ impl World {
 
     pub async fn restore(&self, swap_id: Uuid) -> Handle<Wallet> {
         self.driver.restore(swap_id).await.unwrap()
+    }
+
+    /// Overwrites the stored record, such as with one an older SDK wrote.
+    pub async fn save(&self, record: &SwapRecord) {
+        self.store.save(record).await.unwrap();
     }
 
     pub fn now(&self) -> Timestamp {

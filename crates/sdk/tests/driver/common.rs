@@ -79,6 +79,7 @@ fn record(source: Endpoint, dest: Endpoint) -> SwapRecord {
         sent: Sent::default(),
         server_status: None,
         server_cancel: None,
+        claim_fee_rate: None,
     }
 }
 
@@ -90,7 +91,10 @@ pub fn swap_in() -> SwapRecord {
 pub fn swap_out() -> SwapRecord {
     let source = Endpoint::lightning(invoice(STARTED_AT, DEADLINE - STARTED_AT));
     let dest = Endpoint::on_chain(terms(Side::Dest, SWAP_OUT_CSV), Some("claim".into()));
-    record(source, dest)
+    SwapRecord {
+        claim_fee_rate: Some(FEE_RATE),
+        ..record(source, dest)
+    }
 }
 
 pub fn observed(outputs: Vec<Output>) -> Observed {
@@ -114,6 +118,7 @@ pub fn output(txid: String, value: u64, height: Option<Height>) -> Output {
         utxo: SwapUtxo::bitcoin(txid.clone(), 0, value),
         value,
         height,
+        coinbase: false,
         spend: None,
     }
 }
@@ -133,6 +138,7 @@ pub fn spent(mut output: Output, path: SpendPath, height: Option<Height>) -> Out
         height,
         path,
         fee: Some(SPEND_FEE),
+        fee_rate: Some(FEE_RATE),
     });
     output
 }

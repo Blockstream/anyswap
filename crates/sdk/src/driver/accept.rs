@@ -4,10 +4,9 @@
 use std::collections::HashSet;
 
 use anyswap_core::{
-    PROTOCOL_VERSION,
-    api::{CreateSwapRequest, InfoResponse, MAX_SWAP_LIST_LIMIT, SwapListQuery, SwapState},
+    api::{CreateSwapRequest, InfoResponse, MAX_SWAP_LIST_LIMIT, SwapClaim, SwapState},
     auth::{AuthCore, AuthRequest},
-    fee, invoice, protocol_compatible,
+    fee, invoice, server_compatible,
     types::{
         Chain, NATIVE_ASSET, SwapInStatus as InStage, SwapNetwork, SwapOutStatus as OutStage,
         SwapType,
@@ -15,86 +14,127 @@ use anyswap_core::{
     utils::validate_user_address,
 };
 use bitcoin::secp256k1::{PublicKey, schnorr::Signature};
-use elements::AssetId;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 use uuid::Uuid;
 
 use super::{
-    Driver, Handle, MaybeSend, MaybeSync,
+    ChainConfig, Clock, Driver, Handle, MaybeSend, MaybeSync, SystemClock,
     decide::{deposit_deadline, hold_invoice_deadline},
     error::{DriverError, Refusal},
+    integrator::IntegratorTerms,
     observe::{driven, poll},
     record::{Endpoint, Sent, ServerStatus, Status, SwapRecord, Timestamp},
     rt, wallet_error,
 };
 use crate::{
+    client::SwapFilter,
     swap_in::SwapIn,
     swap_out::SwapOut,
     swap_script::Side,
     wallet::{SwapWallet, SwapWalletExt},
 };
 
-/// `GET /v1/info` reduced to two ends and one amount, with the `quote_id`
-/// that locks it. An end is Lightning when its chain is `None`. Both amounts
+/// `GET /v1/info` reduced to two ends and one amount, with the quote ID
+/// that locks it. An end is Lightning when it has no chain. Both amounts
 /// are binding: the request carries them as they are here.
 #[serde_as]
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "tsify", serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Quote {
     pub source_chain: Option<Chain>,
     pub source_asset_id: Option<String>,
     pub dest_chain: Option<Chain>,
     pub dest_asset_id: Option<String>,
     #[serde_as(as = "DisplayFromStr")]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
     pub receive_amount: u64,
     #[serde_as(as = "DisplayFromStr")]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
     pub send_amount: u64,
     #[serde_as(as = "DisplayFromStr")]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
     pub base_fee: u64,
+    /// The spread less the base fee.
     #[serde_as(as = "DisplayFromStr")]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
     pub service_fee: u64,
+    /// The whole spread: what the user sends less what they receive.
     #[serde_as(as = "DisplayFromStr")]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
     pub fee: u64,
     pub quote_id: Uuid,
-    pub expires_at: Timestamp,
     /// SwapIn: how long after creation the server waits for the deposit to
-    /// confirm, in seconds. `swap_in` refuses it when the chain's
-    /// `funding_timeout` and `min_confs + 1` blocks outlast it.
-    #[serde(default)]
+    /// confirm, in seconds. Creating the swap is refused when the chain's
+    /// funding timeout and the blocks a deposit takes to confirm outlast it.
     pub await_opening_tx: Option<u64>,
+    /// SwapOut: the rate our claim pays, in sat/vB.
+    pub claim_fee_rate: Option<f64>,
+    /// SwapOut: the keypath claim's fee at that rate, paid out of the amount
+    /// received. A claim by the preimage, when the server withholds its key,
+    /// is larger and pays more at the same rate.
+    #[serde_as(as = "Option<DisplayFromStr>", no_default)]
+    #[cfg_attr(feature = "tsify", tsify(type = "string | null"))]
+    pub claim_fee: Option<u64>,
+    /// The server's network. Creating the swap is refused on another.
+    pub network: SwapNetwork,
+    /// The price the quote used: the public one, or the integrator's when it
+    /// is lower. The integrator's JWT for the swap carries it.
+    pub service_ppm: u64,
+}
+
+impl Quote {
+    /// The integrator JWT's claim for the swap `swap_id` of `user_id` on
+    /// this quote.
+    pub(crate) fn claim(&self, swap_id: Uuid, user_id: String) -> SwapClaim {
+        SwapClaim {
+            swap_id,
+            user_id,
+            receive_amount: self.receive_amount,
+            source_chain: self.source_chain,
+            dest_chain: self.dest_chain,
+            service_ppm: self.service_ppm,
+        }
+    }
 }
 
 /// Which end of a quote the caller pins: the amount they receive, or the
 /// amount they spend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TargetAmount {
-    Receive(u64),
-    Send(u64),
+    Receive(#[cfg_attr(feature = "tsify", tsify(type = "bigint"))] u64),
+    Send(#[cfg_attr(feature = "tsify", tsify(type = "bigint"))] u64),
 }
 
-pub(crate) fn quote(
-    info: InfoResponse,
-    network: SwapNetwork,
-    policy_asset: Option<AssetId>,
+/// A quote for a swap from `source` to `dest` from `info`, a `/v1/info` read,
+/// an end being Lightning when its chain is `None`, pinned by the amount the
+/// user receives or the amount they spend. Pinned by what they spend, the
+/// terms are inverted against `info`. A SwapOut's claim pays
+/// `claim_fee_rate`, in sat/vB, which [`Driver::swap_out`] caps at the
+/// chain's `max_fee_rate`; it refuses a quote without one.
+///
+/// Needs no wallet and sends no request, so an app can price an amount as the
+/// user types it from the `/v1/info` it keeps. Create the swap within the
+/// server's `quote_ttl` of that read, which refuses an older `quote_id` as
+/// `QuoteExpired`. `terms` are the user's integrator's, as
+/// [`Integrator::terms`](super::Integrator::terms) gives them, `None` without one.
+pub fn quote(
+    info: &InfoResponse,
     source: Option<Chain>,
     dest: Option<Chain>,
     target: TargetAmount,
-    now: Timestamp,
+    claim_fee_rate: Option<f64>,
+    terms: Option<IntegratorTerms>,
 ) -> Result<Quote, DriverError> {
-    if info.policy.network != network {
-        return Err(Refusal::Network {
-            expected: network,
-            found: info.policy.network,
-        }
-        .into());
-    }
-    if !protocol_compatible(&info.policy.protocol_version) {
-        return Err(Refusal::ProtocolVersion {
-            expected: PROTOCOL_VERSION.into(),
-            found: info.policy.protocol_version,
-        }
-        .into());
+    if !server_compatible(&info.policy.protocol_version) {
+        return Err(DriverError::UnsupportedVersion(
+            info.policy.protocol_version.clone(),
+        ));
     }
     let quote_id = info
         .quote_id
@@ -110,23 +150,17 @@ pub(crate) fn quote(
         .chain
         .get(&chain)
         .ok_or(DriverError::NotQuotable("chain not offered"))?;
-    let asset = match chain {
-        Chain::Bitcoin => NATIVE_ASSET.to_string(),
-        Chain::Liquid => policy_asset
-            .ok_or(Refusal::LiquidNotConfigured)?
-            .to_string(),
-    };
     let asset_policy = policy
         .asset
-        .values()
-        .find(|entry| entry.asset_id == asset)
+        .get(NATIVE_ASSET)
         .ok_or(DriverError::NotQuotable("asset not offered"))?;
+    let asset = asset_policy.asset_id.clone();
     let estimate = info
         .fee_estimates
         .get(&chain)
         .ok_or(DriverError::NotQuotable("no fee estimate"))?;
     let lightning = &info.policy.lightning;
-    let (base_fee, service_ppm, min, max) = match side {
+    let (base_fee, public_ppm, min, max) = match side {
         Side::Source => (
             estimate.source,
             lightning.service_ppm,
@@ -139,6 +173,15 @@ pub(crate) fn quote(
             asset_policy.min_amount,
             asset_policy.max_amount,
         ),
+    };
+    // Without an integrator, `/v1/info`'s terms apply.
+    let (service_ppm, min, max) = match terms {
+        Some(terms) => (
+            terms.service_ppm.min(public_ppm),
+            terms.min_amount,
+            terms.max_amount,
+        ),
+        None => (public_ppm, min, max),
     };
     let min = min.max(base_fee.saturating_mul(policy.min_base_fee_multiplier));
     let min_send = |amount| fee::min_send_for_receive(amount, service_ppm, base_fee);
@@ -166,6 +209,16 @@ pub(crate) fn quote(
         Side::Source => (Some(asset), None),
         Side::Dest => (None, Some(asset)),
     };
+    let claim_fee_rate = claim_fee_rate.filter(|_| matches!(side, Side::Dest));
+    let claim_fee = claim_fee_rate
+        .map(|rate| {
+            fee::claim_fee(chain, rate)
+                .filter(|_| is_fee_rate(rate))
+                .ok_or(DriverError::InvalidQuote(
+                    "claim fee rate is not a fee rate",
+                ))
+        })
+        .transpose()?;
     Ok(Quote {
         source_chain: source,
         source_asset_id,
@@ -177,9 +230,72 @@ pub(crate) fn quote(
         service_fee: send_amount - receive_amount - base_fee,
         fee: send_amount - receive_amount,
         quote_id,
-        expires_at: now + info.quote_ttl,
         await_opening_tx: matches!(side, Side::Source).then_some(policy.timeouts.await_opening_tx),
+        claim_fee_rate,
+        claim_fee,
+        network: info.policy.network,
+        service_ppm,
     })
+}
+
+/// Every check `claim_invoice` fails for a SwapIn against `quote`, none when
+/// [`Driver::swap_in`] would take it: it must be on the quote's network, for
+/// its `receive_amount`, and outlast the `min_confs + 1` blocks of
+/// `chain_config` a deposit takes to confirm. Each failure's
+/// [`code`](DriverError::code) names the check, and an invoice that does not
+/// parse fails only `InvoiceUnreadable`. Lets an app show everything wrong
+/// with an invoice as the user enters it, with the chain's config it gives
+/// the driver.
+pub fn check_invoice(
+    quote: &Quote,
+    claim_invoice: &str,
+    chain_config: &ChainConfig,
+) -> Vec<DriverError> {
+    check_invoice_at(quote, claim_invoice, chain_config, SystemClock.now())
+}
+
+pub(crate) fn check_invoice_at(
+    quote: &Quote,
+    claim_invoice: &str,
+    chain_config: &ChainConfig,
+    now: Timestamp,
+) -> Vec<DriverError> {
+    if !matches!((quote.source_chain, quote.dest_chain), (Some(_), None)) {
+        return vec![DriverError::WrongSwapType];
+    }
+    let unreadable = |e: invoice::InvoiceError| Refusal::InvoiceUnreadable(e.to_string());
+    let mut refusals = Vec::new();
+    match invoice::network(claim_invoice) {
+        Ok(found) if found != quote.network => refusals.push(Refusal::InvoiceNetwork {
+            expected: quote.network,
+            found,
+        }),
+        Ok(_) => {}
+        Err(e) => return vec![unreadable(e).into()],
+    }
+    match invoice::amount_msat(claim_invoice) {
+        Ok(msat) if Some(msat) == quote.receive_amount.checked_mul(1000) => {}
+        Ok(msat) => refusals.push(Refusal::InvoiceAmount {
+            expected: quote.receive_amount.saturating_mul(1000),
+            found: Some(msat),
+        }),
+        Err(invoice::InvoiceError::MissingAmount) => refusals.push(Refusal::InvoiceAmount {
+            expected: quote.receive_amount.saturating_mul(1000),
+            found: None,
+        }),
+        Err(e) => refusals.push(unreadable(e)),
+    }
+    let needed = (u64::from(chain_config.min_confs) + 1) * chain_config.block_time;
+    match invoice::expiry_at(claim_invoice).map(|at| at.saturating_sub(now)) {
+        Ok(left) if left <= needed => refusals.push(Refusal::InvoiceExpiry { left, needed }),
+        Ok(_) => {}
+        Err(e) => refusals.push(unreadable(e)),
+    }
+    refusals.into_iter().map(DriverError::from).collect()
+}
+
+pub(crate) fn is_fee_rate(rate: f64) -> bool {
+    rate.is_finite() && rate > 0.0
 }
 
 impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
@@ -284,6 +400,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
                     sent: Sent::default(),
                     server_status,
                     server_cancel: None,
+                    claim_fee_rate: None,
                 }
             }
             Side::Dest => {
@@ -338,6 +455,11 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
                     chain_config.min_confs + chain_config.claim_margin,
                     0xFFFF,
                 )?;
+                if req.claim_fee_rate.is_some_and(|rate| !is_fee_rate(rate)) {
+                    return Err(
+                        Refusal::Malformed("claim fee rate is not a fee rate".into()).into(),
+                    );
+                }
                 let status = funding(hold_invoice_deadline(started_at, Some(hold_invoice)));
                 let terms = swap.terms();
                 SwapRecord {
@@ -358,6 +480,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
                     sent: Sent::default(),
                     server_status,
                     server_cancel: None,
+                    claim_fee_rate: req.claim_fee_rate,
                 }
             }
         };
@@ -567,22 +690,24 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
     /// going on repeated or made up entries.
     pub async fn restore_all(&self) -> Result<RestoreReport, DriverError> {
         let stored: HashSet<Uuid> = self.core.store.list().await?.into_iter().collect();
-        let wallet = self.core.ctx.wallet();
-        let pubkey = wallet.identity_pubkey().map_err(wallet_error)?;
-        let mut query = SwapListQuery {
-            user_id: wallet.user_id().map_err(wallet_error)?,
+        let pubkey = self
+            .core
+            .ctx
+            .wallet()
+            .identity_pubkey()
+            .map_err(wallet_error)?;
+        let mut filter = SwapFilter {
             limit: MAX_SWAP_LIST_LIMIT,
-            offset: 0,
             with_create_request: true,
-            ..SwapListQuery::default()
+            ..SwapFilter::default()
         };
 
         let mut report = RestoreReport::default();
         let mut seen = HashSet::new();
         let limit = self.config.server_timeout;
         loop {
-            let page = rt::bounded(limit, self.core.client.list_swaps(&query)).await?;
-            query.offset += page.swaps.len() as u32;
+            let page = rt::bounded(limit, self.core.client.list_swaps(&filter)).await?;
+            filter.offset += page.swaps.len() as u32;
             let mut ours = false;
             for state in page.swaps {
                 let id = state.swap_id;

@@ -2,7 +2,10 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use anyswap_core::types::{Chain, Outpoint, SwapInStatus, SwapOutStatus, SwapType};
 use async_trait::async_trait;
-use bitcoin::secp256k1::{PublicKey, SecretKey};
+use bitcoin::{
+    constants::COINBASE_MATURITY,
+    secp256k1::{PublicKey, SecretKey},
+};
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 use thiserror::Error;
@@ -14,57 +17,94 @@ use super::{
 };
 use crate::swap_script::{Side, Terms};
 
+/// The TypeScript names of the foreign types the records carry, each the
+/// string its serde form is. `Uuid` is core's.
+#[cfg(feature = "tsify")]
+#[wasm_bindgen::prelude::wasm_bindgen(typescript_custom_section)]
+const FOREIGN_TYPES: &str = r#"
+export type PublicKey = string;
+export type SecretKey = string;
+"#;
+
 /// Unix seconds.
+#[cfg_attr(feature = "tsify", tsify::declare)]
 pub type Timestamp = u64;
 
 /// A block height on the swap's chain.
+#[cfg_attr(feature = "tsify", tsify::declare)]
 pub type Height = u32;
 
 /// One swap as the driver keeps it: both ends frozen at acceptance, the
-/// status, and what the chain cannot report. Our own keys derive from
-/// `swap_id`. Amounts serialize as decimal strings, as the API's do.
+/// status, and what the chain cannot report. Our own keys derive from the
+/// swap ID. Amounts serialize as decimal strings, as the API's do.
 #[serde_as]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+// TypeScript reads the driver's types camelCase. The aliases load a record
+// that the TypeScript SDK saved before, with snake_case keys.
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "tsify", serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SwapRecord {
     pub version: u32,
+    #[cfg_attr(feature = "tsify", serde(alias = "swap_id"))]
     pub swap_id: Uuid,
+    #[cfg_attr(feature = "tsify", serde(alias = "payment_hash"))]
     pub payment_hash: [u8; 32],
     pub source: Endpoint,
     pub dest: Endpoint,
     #[serde_as(as = "DisplayFromStr")]
+    #[cfg_attr(feature = "tsify", serde(alias = "send_amount"))]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
     pub send_amount: u64,
     #[serde_as(as = "DisplayFromStr")]
+    #[cfg_attr(feature = "tsify", serde(alias = "receive_amount"))]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
     pub receive_amount: u64,
-    /// The server's split of `send_amount - receive_amount`: `base_fee` for
-    /// its transactions, `service_fee` the rest.
+    /// The server's split of what the user sends less what they receive: the
+    /// base fee for its transactions, the service fee the rest.
     #[serde_as(as = "DisplayFromStr")]
+    #[cfg_attr(feature = "tsify", serde(alias = "base_fee"))]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
     pub base_fee: u64,
     #[serde_as(as = "DisplayFromStr")]
+    #[cfg_attr(feature = "tsify", serde(alias = "service_fee"))]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
     pub service_fee: u64,
     /// Our own clock at acceptance.
+    #[cfg_attr(feature = "tsify", serde(alias = "started_at"))]
     pub started_at: Timestamp,
     pub status: Status,
     /// SwapIn: what under the script is ours, as the last pass left it.
-    #[serde(default)]
     pub funds: Vec<Fund>,
-    /// When the status first became final: our clock, or the server's on
-    /// restore. What `refund_timeout` counts from.
-    #[serde(default)]
+    /// When the status was first seen final with nothing under the script
+    /// waiting in the mempool: our clock, or the server's on restore. What the
+    /// driver's refund timeout counts from.
+    #[cfg_attr(feature = "tsify", serde(alias = "ended_at"))]
     pub ended_at: Option<Timestamp>,
-    /// The preimage once seen and hashed to `payment_hash`: on a SwapIn the
+    /// The preimage once seen and hashed to the payment hash: on a SwapIn the
     /// server's, from its report or its claim, on a SwapOut ours, from a claim
     /// of ours on chain.
     pub preimage: Option<[u8; 32]>,
     pub sent: Sent,
-    /// The server's status as the last pass that reached it read it, `None`
+    /// The server's status as the last pass that reached it read it, unset
     /// before one. Shown, never decided on.
-    #[serde(default)]
+    #[cfg_attr(feature = "tsify", serde(alias = "server_status"))]
     pub server_status: Option<String>,
     /// The server's cancel, kept from the first pass that read one. Never
     /// cleared, since a cancel is final on the server.
-    #[serde(default)]
+    #[cfg_attr(feature = "tsify", serde(alias = "server_cancel"))]
     pub server_cancel: Option<ServerCancel>,
+    /// SwapOut: our claim's rate in sat/vB, the quote's claim fee rate raised
+    /// by bumps. A restore reads the quoted rate back from the signed
+    /// request, without the bumps. Unset on a SwapIn, or on a SwapOut from
+    /// before it, whose claim pays the estimate.
+    #[serde(default)]
+    #[cfg_attr(feature = "tsify", serde(alias = "claim_fee_rate"))]
+    pub claim_fee_rate: Option<f64>,
 }
+
+// `claim_fee_rate` is checked finite before it is kept, so it is never NaN.
+impl Eq for SwapRecord {}
 
 /// The server's status by name, `In` for a SwapIn and `Out` for a SwapOut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::Display)]
@@ -91,18 +131,24 @@ impl ServerStatus {
 /// not. The server holds the opposite role on each end, the claim key of a
 /// source and the refund key of a dest.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "tsify", serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Endpoint {
     pub chain: Option<Chain>,
     pub asset: Option<String>,
     pub csv: Option<u32>,
+    #[cfg_attr(feature = "tsify", serde(alias = "server_pubkey"))]
     pub server_pubkey: Option<PublicKey>,
+    #[cfg_attr(feature = "tsify", serde(alias = "server_blinding_pubkey"))]
     pub server_blinding_pubkey: Option<PublicKey>,
     /// On chain, where the end pays out: the refund address of a source, the
     /// claim address of a dest.
     pub destination: Option<String>,
     /// Lightning: the invoice, paid to a SwapIn, paid by a SwapOut.
     pub invoice: Option<String>,
-    /// The server's key, once it arrived and verified against `server_pubkey`.
+    /// The server's key, once it arrived and verified against its public key.
+    #[cfg_attr(feature = "tsify", serde(alias = "server_privkey"))]
     pub server_privkey: Option<SecretKey>,
 }
 
@@ -158,12 +204,20 @@ impl SwapRecord {
     pub(crate) fn refund_keypath(&self) -> Option<SecretKey> {
         self.source.server_privkey.filter(|_| !self.sent.refund_key)
     }
-
     /// SwapIn: whether an output with `confs` confirmations is out of our
-    /// reach: unconfirmed, so a refund never spends a mempool chain, or its
-    /// CSV still running and no keypath to refund it by.
-    pub(crate) fn locked(&self, csv: u32, confs: u32) -> bool {
-        confs == 0 || (self.refund_keypath().is_none() && confs < csv)
+    /// reach: unconfirmed, so a refund never spends a mempool chain, or still
+    /// within its `refund_wait`.
+    pub(crate) fn locked(&self, csv: u32, coinbase: bool, confs: u32) -> bool {
+        confs == 0 || confs < self.refund_wait(csv, coinbase)
+    }
+
+    /// SwapIn: how many blocks after its confirmation a refund of an output
+    /// can first be mined: its CSV with no keypath to refund it by, and the
+    /// coinbase maturity for a coinbase output, which Elements keeps too.
+    pub(crate) fn refund_wait(&self, csv: u32, coinbase: bool) -> u32 {
+        let csv = self.refund_keypath().map_or(csv, |_| 0);
+        let maturity = if coinbase { COINBASE_MATURITY } else { 0 };
+        csv.max(maturity)
     }
 
     pub fn server_status(&self) -> Option<ServerStatus> {
@@ -227,8 +281,12 @@ impl SwapRecord {
 
 /// The messages already delivered, since a message leaves no trace on chain.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "tsify", serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Sent {
     pub cancel: bool,
+    #[cfg_attr(feature = "tsify", serde(alias = "refund_key"))]
     pub refund_key: bool,
     pub preimage: bool,
 }
@@ -237,39 +295,58 @@ pub struct Sent {
 /// absolute so two quiet passes produce an equal status.
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "tsify", serde(rename_all_fields = "camelCase"))]
 #[serde(tag = "status")]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum Status {
     /// Restored, before its first pass: where it stands is not known yet.
     Restoring,
-    /// `pending` while a transaction under the script waits in the mempool,
-    /// which holds off the cancel past `expires_at`.
+    /// `expires_at` is the time to pay by: a SwapIn's is `min_confs + 1`
+    /// blocks before its invoice expires, a SwapOut's no later than its claim
+    /// invoice's expiry. `pending` while a transaction under the script waits
+    /// in the mempool, which holds off the cancel past `expires_at`.
     Funding {
+        #[cfg_attr(feature = "tsify", serde(alias = "expires_at"))]
         expires_at: Timestamp,
+        #[cfg_attr(feature = "tsify", serde(alias = "cancel_sent"))]
         cancel_sent: bool,
         #[serde(default)]
         pending: bool,
     },
-    /// `max_fee_rate` is the chain's, in sat/vB. SwapOut: `fee_rate_spike` is
-    /// the fee estimate while it holds the preimage: above `max_fee_rate`, or
-    /// more than a claim of the opening can pay.
+    /// From the first confirmation. `max_fee_rate` is the chain's, in sat/vB.
+    /// SwapOut: `fee_rate_spike` is the fee estimate while it holds the
+    /// preimage: above `max_fee_rate`, or more than a claim of the opening can
+    /// pay.
     Confirming {
         txid: String,
         confs: u32,
         needed: u32,
         #[serde(default)]
+        #[cfg_attr(feature = "tsify", serde(alias = "max_fee_rate"))]
         max_fee_rate: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "tsify", serde(alias = "fee_rate_spike"))]
         fee_rate_spike: Option<f64>,
     },
     /// SwapOut only. The preimage may have left: claiming the opening, with
-    /// `claim` and its `fee` once a claim of ours is broadcast.
+    /// `claim`, its `fee` and its `fee_rate` in sat/vB once our claim is seen.
+    /// `fee_rate_spike` is the fee estimate while a bump to it would replace
+    /// our claim: the rate to offer.
     Claiming {
         opening: String,
         claim: Option<String>,
         confs: u32,
         #[serde(default)]
         #[serde_as(as = "Option<DisplayFromStr>")]
+        #[cfg_attr(feature = "tsify", tsify(type = "string | null"))]
         fee: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "tsify", serde(alias = "fee_rate"))]
+        fee_rate: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "tsify", serde(alias = "fee_rate_spike"))]
+        fee_rate_spike: Option<f64>,
     },
     /// `fee` is our claim's on a SwapOut, and `None` on a SwapIn, whose
     /// payout is the server's.
@@ -278,6 +355,7 @@ pub enum Status {
         payout: Option<String>,
         #[serde(default)]
         #[serde_as(as = "Option<DisplayFromStr>")]
+        #[cfg_attr(feature = "tsify", tsify(type = "string | null"))]
         fee: Option<u64>,
     },
     /// The swap did not happen, for `reason`. On a SwapOut the server canceled
@@ -303,7 +381,10 @@ impl Eq for Status {}
 
 /// Why a swap ended `Canceled`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "tsify", serde(rename_all_fields = "camelCase"))]
 #[serde(tag = "kind")]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum CancelReason {
     /// The server gave the swap up, in its words: a SwapIn's key, a SwapOut's
     /// report before any opening.
@@ -320,10 +401,15 @@ pub enum CancelReason {
 }
 
 /// The server's cancel in its words: its `ErrorType` name and the message
-/// the cancel came with.
+/// the cancel came with. Shown, never verified.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "tsify", serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct ServerCancel {
+    #[cfg_attr(feature = "tsify", serde(alias = "error_type"))]
     pub error_type: Option<String>,
+    #[cfg_attr(feature = "tsify", serde(alias = "cancel_message"))]
     pub cancel_message: Option<String>,
 }
 
@@ -332,19 +418,28 @@ pub struct ServerCancel {
 /// output the server took by its own path.
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "tsify", serde(rename_all = "camelCase"))]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct Fund {
     pub outpoint: Outpoint,
+    /// In sats.
     #[serde_as(as = "DisplayFromStr")]
+    #[cfg_attr(feature = "tsify", tsify(type = "string"))]
     pub amount: u64,
     pub state: FundState,
 }
 
+/// Where the refund of one `Fund` stands.
 #[serde_as]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "tsify", derive(tsify::Tsify))]
+#[cfg_attr(feature = "tsify", serde(rename_all_fields = "camelCase"))]
 #[serde(tag = "state")]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum FundState {
-    /// Under the CSV until `at`, which a pass always sets, since only
-    /// confirmed outputs are listed.
+    /// Under the CSV, or a coinbase output not yet mature, until `at`, which a
+    /// pass always sets, since only confirmed outputs are listed.
     Locked { at: Option<Height> },
     /// Spendable now and worth its refund: the next refund takes it.
     Refundable,
@@ -353,11 +448,13 @@ pub enum FundState {
     /// the rate makes it worth its refund.
     Dust,
     /// In our refund `txid`, not yet in a block. `fee` is the whole
-    /// transaction's, shared by every fund it took.
+    /// transaction's, shared by every fund it took: group by `txid` before
+    /// adding fees up.
     Refunding {
         txid: String,
         #[serde(default)]
         #[serde_as(as = "Option<DisplayFromStr>")]
+        #[cfg_attr(feature = "tsify", tsify(type = "string | null"))]
         fee: Option<u64>,
     },
     /// In our refund `txid`, in a block, with `fee` as in `Refunding`.
@@ -365,6 +462,7 @@ pub enum FundState {
         txid: String,
         #[serde(default)]
         #[serde_as(as = "Option<DisplayFromStr>")]
+        #[cfg_attr(feature = "tsify", tsify(type = "string | null"))]
         fee: Option<u64>,
     },
 }

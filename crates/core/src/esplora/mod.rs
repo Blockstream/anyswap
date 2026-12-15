@@ -5,14 +5,16 @@
 //! 429: up to 6 times, waiting from 256 ms and doubling, so a rate limit slows a
 //! pass rather than failing it. A rate limit turns a broadcast away unread, while
 //! a 500 or 503 may be its answer.
+//!
+//! On wasm32 every read skips the browser's HTTP cache. Esplora lets it keep an
+//! unconfirmed answer, such as an output being unspent, for seconds, which would
+//! hide a spend the caller has just broadcast.
 
 use std::time::Duration;
 
 use ::bitcoin::{Amount, Txid};
-use esplora_client::{
-    RETRYABLE_ERROR_CODES,
-    r#async::{DefaultSleeper, Sleeper},
-};
+use reqwest::StatusCode;
+use serde::Deserialize;
 use thiserror::Error;
 
 pub mod bitcoin;
@@ -24,12 +26,18 @@ pub use self::{bitcoin::BitcoinEsplora, liquid::LiquidEsplora};
 /// client built with `new`.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Set for `esplora-client` too, not left to its default: a driver over a rate
-/// limit relies on it to slow down rather than fail its swaps.
+/// A driver over a rate limit relies on it to slow down rather than fail its
+/// swaps.
 const MAX_RETRIES: usize = 6;
 
-/// The wait `esplora-client` starts from, which it does not let us set.
 const BASE_BACKOFF: Duration = Duration::from_millis(256);
+
+/// The answers a read is asked again on.
+const RETRYABLE_STATUSES: [StatusCode; 3] = [
+    StatusCode::TOO_MANY_REQUESTS,
+    StatusCode::INTERNAL_SERVER_ERROR,
+    StatusCode::SERVICE_UNAVAILABLE,
+];
 
 /// Runs `attempt` until `retry` accepts its result, at most [`MAX_RETRIES`] more
 /// times, doubling the wait each time.
@@ -44,31 +52,86 @@ where
             return result;
         }
         drop(result);
-        DefaultSleeper::sleep(delay).await;
+        crate::utils::sleep(delay).await;
         delay *= 2;
     }
     attempt().await
 }
 
-/// A GET, asked again on the answers `esplora-client` asks its reads again on.
-async fn read(client: &reqwest::Client, url: &str) -> Result<reqwest::Response, reqwest::Error> {
-    retrying(
-        || client.get(url).send(),
-        |result| {
-            matches!(result, Ok(response)
-                if RETRYABLE_ERROR_CODES.contains(&response.status().as_u16()))
-        },
-    )
-    .await
+/// What both clients send their requests over: one connection pool, and how
+/// long each try of a request may go unanswered. The limit goes on every
+/// request, since reqwest on wasm32 takes none on the client.
+#[derive(Debug, Clone)]
+struct Http {
+    client: reqwest::Client,
+    timeout: Duration,
+}
+
+impl Http {
+    /// One GET, not asked again.
+    async fn get(&self, url: &str) -> Result<reqwest::Response, reqwest::Error> {
+        let request = self.client.get(url).timeout(self.timeout);
+        #[cfg(target_arch = "wasm32")]
+        let request = request.fetch_cache_no_store();
+        request.send().await
+    }
+
+    /// A GET, asked again on [`RETRYABLE_STATUSES`].
+    async fn read(&self, url: &str) -> Result<reqwest::Response, reqwest::Error> {
+        retrying(
+            || self.get(url),
+            |result| matches!(result, Ok(response) if RETRYABLE_STATUSES.contains(&response.status())),
+        )
+        .await
+    }
+
+    /// Posts a transaction's hex to `url`, sent again only while rate limited.
+    async fn post_tx(&self, url: &str, hex: String) -> Result<(), EsploraError> {
+        let response = retrying(
+            || {
+                self.client
+                    .post(url)
+                    .body(hex.clone())
+                    .timeout(self.timeout)
+                    .send()
+            },
+            |result| {
+                matches!(result, Ok(response) if response.status() == StatusCode::TOO_MANY_REQUESTS)
+            },
+        )
+        .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(EsploraError::BroadcastRefused {
+            status: status.as_u16(),
+            reason: response.text().await.unwrap_or_default(),
+        })
+    }
+}
+
+/// A transaction's confirmation status as Esplora writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+struct ApiTxStatus {
+    confirmed: bool,
+    block_height: Option<u32>,
+}
+
+impl ApiTxStatus {
+    /// A response claiming confirmation without a height is treated as unconfirmed.
+    fn confirmation_height(self) -> Option<u32> {
+        self.block_height.filter(|_| self.confirmed)
+    }
 }
 
 #[derive(Debug, Error)]
 pub enum EsploraError {
     #[error(transparent)]
-    Client(#[from] esplora_client::Error),
-
-    #[error(transparent)]
     Http(#[from] reqwest::Error),
+
+    #[error("broadcast refused with {status}: {reason}")]
+    BroadcastRefused { status: u16, reason: String },
 
     #[error("invalid fee rate: {0} sat/vB")]
     InvalidFeeRate(f64),
@@ -174,5 +237,70 @@ mod tests {
         assert_eq!(result, 3);
         let elapsed = started.elapsed().as_millis();
         assert!((768..780).contains(&elapsed), "{elapsed} ms");
+    }
+
+    fn http(timeout: Duration) -> Http {
+        Http {
+            client: reqwest::Client::new(),
+            timeout,
+        }
+    }
+
+    #[tokio::test]
+    async fn fails_a_try_unanswered_past_the_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(path("/slow"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+
+        let error = http(Duration::from_millis(100))
+            .read(&format!("{}/slow", server.uri()))
+            .await
+            .unwrap_err();
+
+        assert!(error.is_timeout(), "{error}");
+    }
+
+    #[tokio::test]
+    async fn gives_each_try_its_own_timeout() {
+        let server = MockServer::start().await;
+        let slow = |status| ResponseTemplate::new(status).set_delay(Duration::from_millis(300));
+        Mock::given(path("/tip"))
+            .respond_with(slow(429))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/tip"))
+            .respond_with(slow(200))
+            .mount(&server)
+            .await;
+
+        let response = http(Duration::from_millis(500))
+            .read(&format!("{}/tip", server.uri()))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn api_status_maps_only_confirmed_blocks() {
+        assert_eq!(
+            ApiTxStatus {
+                confirmed: true,
+                block_height: Some(42),
+            }
+            .confirmation_height(),
+            Some(42)
+        );
+        assert_eq!(
+            ApiTxStatus {
+                confirmed: false,
+                block_height: Some(42),
+            }
+            .confirmation_height(),
+            None
+        );
     }
 }

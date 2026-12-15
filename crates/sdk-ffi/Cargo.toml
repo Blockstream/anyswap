@@ -1,0 +1,37 @@
+[package]
+name = "anyswap-ffi"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Kotlin and Swift bindings for AnySwap, generated with UniFFI: swaps between Lightning and on-chain Bitcoin or Liquid"
+edition = "2024"
+exclude = ["kotlin"]
+
+[lib]
+name = "anyswap"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[features]
+cli = ["uniffi/cli"]
+
+[dependencies]
+anyswap-sdk = { workspace = true, features = ["esplora", "uniffi"] }
+async-trait = { workspace = true }
+bip39 = { workspace = true }
+hex = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+uniffi = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+anyswap-core = { workspace = true }
+tokio = { workspace = true }

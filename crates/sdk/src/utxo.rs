@@ -183,6 +183,7 @@ pub(crate) fn refund_threshold(chain: Chain, fee_rate: f64) -> Option<u64> {
 /// The highest fee rate, in whole sat/vB, a claim of an opening worth
 /// `value` can pay and still leave the smallest output any address takes.
 /// Sized by the preimage path, the larger of the two claim paths.
+#[cfg(feature = "driver")]
 pub(crate) fn max_claim_fee_rate(chain: Chain, value: u64) -> f64 {
     let (vsize, dust) = match chain {
         Chain::Bitcoin => (transaction::CLAIM_VSIZE, transaction::MAX_DUST),

@@ -1,13 +1,16 @@
 use anyswap_sdk::{
-    driver::{Action, CancelReason, Message, Path, ServerCancel, Spend, Status},
+    driver::{
+        Action, CancelReason, ChainConfig, Message, Observed, Path, ServerCancel, Spend, Status,
+        SwapRecord,
+    },
     swap_script::SpendPath,
     utxo::SwapUtxo,
 };
 
 use crate::common::{
     DEADLINE, FEE_RATE, PREIMAGE, RECEIVE_AMOUNT, SEND_AMOUNT, SPEND_FEE, STARTED_AT, SWAP_OUT_CSV,
-    confs, invoice, observed, opening, opening_txid, output, run, server_key, spend_txid, spent,
-    swap_out, txid,
+    confs, invoice, observed, opening, opening_txid, output, run, run_with, server_key, spend_txid,
+    spent, swap_out, txid,
 };
 
 fn funding(expires_at: u64, cancel_sent: bool) -> Status {
@@ -31,9 +34,11 @@ fn confirming(confs: u32, fee_rate_spike: Option<f64>) -> Status {
 fn claiming(claim: Option<String>, confs: u32, fee: Option<u64>) -> Status {
     Status::Claiming {
         opening: opening_txid(),
+        fee_rate: claim.as_ref().map(|_| FEE_RATE),
         claim,
         confs,
         fee,
+        fee_rate_spike: None,
     }
 }
 
@@ -318,6 +323,188 @@ fn claim_in_block_is_not_replaced() {
     assert!(decision.action.is_none());
 }
 
+fn pending_claim(record: &SwapRecord, opening_confs: u32, claim_height: Option<u32>) -> Observed {
+    let mut output = spent(
+        opening(record, confs(opening_confs)),
+        SpendPath::Preimage(PREIMAGE),
+        claim_height,
+    );
+    if let Some(spend) = &mut output.spend {
+        spend.fee_rate = record.claim_fee_rate.or(spend.fee_rate);
+    }
+    observed(vec![output])
+}
+
+#[test]
+fn quoted_rate_holds_while_claim_margin_is_left() {
+    let mut record = swap_out();
+    record.sent.preimage = true;
+    record.claim_fee_rate = Some(1.0);
+
+    let decision = run(&record, &pending_claim(&record, 3, None));
+
+    assert_eq!(
+        decision.status,
+        Status::Claiming {
+            opening: opening_txid(),
+            claim: Some(spend_txid()),
+            confs: 0,
+            fee: Some(SPEND_FEE),
+            fee_rate: Some(1.0),
+            fee_rate_spike: Some(FEE_RATE),
+        }
+    );
+    assert_eq!(
+        decision.action,
+        claim_of(Path::Preimage, 1.0, Some(spend_txid()))
+    );
+}
+
+#[test]
+fn spike_counts_from_the_higher_of_the_pending_claim_and_the_next() {
+    for (planned, pending) in [(1.0, FEE_RATE - 0.5), (FEE_RATE - 0.5, 0.5)] {
+        let mut record = swap_out();
+        record.sent.preimage = true;
+        record.claim_fee_rate = Some(planned);
+        let mut observed = pending_claim(&record, 3, None);
+        if let Some(spend) = &mut observed.outputs[0].spend {
+            spend.fee_rate = Some(pending);
+        }
+
+        let decision = run(&record, &observed);
+
+        assert!(
+            matches!(
+                decision.status,
+                Status::Claiming {
+                    fee_rate_spike: None,
+                    ..
+                }
+            ),
+            "planned {planned}, pending {pending}"
+        );
+    }
+}
+
+#[test]
+fn estimate_takes_over_once_claim_margin_runs_out() {
+    let mut record = swap_out();
+    record.sent.preimage = true;
+    record.claim_fee_rate = Some(1.0);
+    let opening_confs = SWAP_OUT_CSV - ChainConfig::bitcoin().claim_margin + 1;
+
+    let decision = run(&record, &pending_claim(&record, opening_confs, None));
+
+    assert!(matches!(
+        decision.status,
+        Status::Claiming {
+            fee_rate_spike: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        decision.action,
+        claim_of(Path::Preimage, FEE_RATE, Some(spend_txid()))
+    );
+}
+
+#[test]
+fn quoted_rate_above_the_estimate_shows_no_spike() {
+    let mut record = swap_out();
+    record.sent.preimage = true;
+    record.claim_fee_rate = Some(5.0);
+
+    let decision = run(&record, &pending_claim(&record, 3, None));
+
+    assert!(matches!(
+        decision.status,
+        Status::Claiming {
+            fee_rate_spike: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        decision.action,
+        claim_of(Path::Preimage, 5.0, Some(spend_txid()))
+    );
+}
+
+#[test]
+fn quoted_rate_is_capped_at_max_fee_rate() {
+    let mut record = swap_out();
+    record.sent.preimage = true;
+    record.claim_fee_rate = Some(1.0);
+    let chain_config = ChainConfig {
+        max_fee_rate: 0.5,
+        ..ChainConfig::bitcoin()
+    };
+
+    let decision = run_with(&record, &pending_claim(&record, 3, None), &chain_config);
+
+    assert_eq!(
+        decision.action,
+        claim_of(Path::Preimage, 0.5, Some(spend_txid()))
+    );
+}
+
+#[test]
+fn rise_below_min_bump_rate_shows_no_spike() {
+    let mut record = swap_out();
+    record.sent.preimage = true;
+    record.claim_fee_rate = Some(FEE_RATE - 0.5);
+
+    let decision = run(&record, &pending_claim(&record, 3, None));
+
+    assert!(matches!(
+        decision.status,
+        Status::Claiming {
+            fee_rate_spike: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn spike_is_capped_at_what_the_opening_affords() {
+    let mut record = swap_out();
+    record.sent.preimage = true;
+    record.receive_amount = 10_000;
+    record.claim_fee_rate = Some(1.0);
+    let mut observed = pending_claim(&record, 3, None);
+    observed.fee_rate = 80.0;
+
+    let decision = run(&record, &observed);
+
+    assert!(matches!(
+        decision.status,
+        Status::Claiming {
+            fee_rate_spike: Some(62.0),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn spike_is_capped_at_max_fee_rate() {
+    let mut record = swap_out();
+    record.sent.preimage = true;
+    record.claim_fee_rate = Some(0.5);
+    let chain_config = ChainConfig {
+        max_fee_rate: 1.5,
+        ..ChainConfig::bitcoin()
+    };
+
+    let decision = run_with(&record, &pending_claim(&record, 3, None), &chain_config);
+
+    assert!(matches!(
+        decision.status,
+        Status::Claiming {
+            fee_rate_spike: Some(1.5),
+            ..
+        }
+    ));
+}
+
 /// When the server's refund is in the mempool, the status shows no claim of ours.
 #[test]
 fn pending_server_refund_is_not_our_claim() {
@@ -461,6 +648,7 @@ fn server_cancel_waits_out_a_pending_transaction() {
 #[test]
 fn claim_fee_rate_is_capped_at_max() {
     let mut record = swap_out();
+    record.claim_fee_rate = None;
     record.sent.preimage = true;
     let mut observed = observed(vec![opening(&record, confs(3))]);
     observed.fee_rate = 150.0;

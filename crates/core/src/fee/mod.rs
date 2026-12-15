@@ -54,6 +54,18 @@ pub fn min_fee_rate(chain: Chain) -> f64 {
     }
 }
 
+/// The smallest raise of a claim's rate, in sat/vB, that nodes relay as a
+/// replacement. On Bitcoin it is Core's older default `incrementalrelayfee`.
+/// Elements charges its 0.1 sat/vB on the full vsize, which the rangeproof of
+/// a confidential keypath claim makes 1,309 vB against the 193 discounted
+/// vbytes our rates count, so a raise there needs 0.68.
+pub fn min_bump_rate(chain: Chain) -> f64 {
+    match chain {
+        Chain::Bitcoin => 1.0,
+        Chain::Liquid => 0.8,
+    }
+}
+
 /// Fee a transaction of `vsize` vbytes pays on `chain` at `fee_rate` sat/vB. The
 /// single definition of what a chain charges, so quotes, the transaction
 /// builders, and callers weighing an output all price the same way.
@@ -67,6 +79,17 @@ pub fn fee_for_vsize(chain: Chain, vsize: u64, fee_rate: f64) -> Option<u64> {
     }
 }
 
+/// Fee of a SwapOut's keypath claim on `chain` at `fee_rate` sat/vB; a
+/// preimage claim pays more on Bitcoin. `None` as for [`fee_for_vsize`].
+pub fn claim_fee(chain: Chain, fee_rate: f64) -> Option<u64> {
+    let vsize = match chain {
+        Chain::Bitcoin => crate::transaction::KEYPATH_VSIZE,
+        // Liquid's discounted claim size covers both paths.
+        Chain::Liquid => crate::transaction::liquid::CLAIM_VSIZE,
+    };
+    fee_for_vsize(chain, vsize, fee_rate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +101,12 @@ mod tests {
                 assert_eq!(fee_for_vsize(chain, 250, rate), None, "{chain:?} at {rate}");
             }
         }
+    }
+
+    #[test]
+    fn claim_fee_prices_the_keypath_claim_on_bitcoin_and_the_claim_on_liquid() {
+        assert_eq!(claim_fee(Chain::Bitcoin, 2.0), Some(222));
+        assert_eq!(claim_fee(Chain::Liquid, 0.1), Some(25));
     }
 
     #[test]

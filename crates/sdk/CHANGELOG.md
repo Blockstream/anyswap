@@ -1,5 +1,117 @@
 # Changelog
 
+## [1.15.0]
+
+- **Breaking:** `BitcoinEsplora` no longer derefs to esplora-client's
+  `AsyncClient`, and `anyswap-core` no longer depends on esplora-client.
+  `EsploraError::Client` is gone, and a broadcast the explorer refuses on
+  either chain is `EsploraError::BroadcastRefused`, with the explorer's reason.
+- **Breaking:** `CreateSwapRequest::webhook`, `WebhookRequest`,
+  `InfoResponse::webhook` and `WebhookInfo` are removed, since a swap can no
+  longer register a webhook.
+- **Breaking:** `CreateSwapRequest` gains `integrator_id`, and `SwapState`
+  gains `integrator_id` and `user_id`.
+- **Breaking:** `ErrorCode` and `DriverErrorCode` gain
+  `InvalidIntegratorJwt`, the server's refusal of an integrator ID without a
+  valid integrator JWT, and `DriverErrorCode` gains `Integrator`.
+- **Breaking:** `ServerClient::create_swap` and `HttpClient::create_swap`
+  take the integrator's JWT for the swap, sent in
+  `X-Anyswap-Integrator-Jwt`.
+- **Breaking:** `Quote` gains `service_ppm`, the price it used, and
+  `DriverError` gains `Integrator`, carrying an `IntegratorError`.
+- **Breaking:** A SwapOut's claim pays the rate fixed at the quote,
+  `claim_fee_rate`, instead of each pass's fee estimate, so quoting a SwapOut
+  fails while the chain backend is unreachable. `Quote` gains `claim_fee_rate`
+  and `claim_fee`, `SwapRecord` and `CreateSwapRequest` gain `claim_fee_rate`,
+  and `Driver::swap_out` caps it at the chain's `max_fee_rate` and refuses a
+  quote without it with the new `DriverError::InvalidQuote`.
+- **Breaking:** `Handle::bump` raises the rate of a SwapOut's claim, and a
+  refused bump fails with the new `DriverError::NotBumpable`.
+  `Status::Claiming` and `Spender` gain `fee_rate`, `Status::Claiming` gains
+  `fee_rate_spike`, the rate to offer, and `fee::claim_fee` and
+  `fee::min_bump_rate` are new.
+- **Breaking:** `HttpClient::list_swaps` and `ServerClient::list_swaps` take a
+  `SwapFilter` instead of `SwapListQuery`: the client names the wallet, a page
+  holds 20 swaps unless set, and statuses and cancel reasons are lists.
+- **Breaking:** `BitcoinEsplora::with_timeout` and `LiquidEsplora::with_timeout`
+  take a built client and return it, as in
+  `BitcoinEsplora::new(url)?.with_timeout(timeout)`.
+- **Breaking:** `Quote` gains `network`, and `Driver::swap_in` and
+  `Driver::swap_out` refuse a quote on another network than the wallet's, or
+  for another asset than the one the client trades, before creating the swap.
+- **Breaking:** `Quote::expires_at` and `DriverError::QuoteExpired` are
+  removed: the server refuses a quote older than its `quote_ttl`, as
+  `DriverError::Server` with `ErrorCode::QuoteExpired`.
+- **Breaking:** A record written by SDK 1.2.0 no longer loads, where it loaded
+  but could not be driven since 1.3.0. Finish such swaps with SDK 1.2.0.
+- **Breaking:** `Driver::swap_in` refuses an invoice with
+  `Refusal::InvoiceUnreadable`, `InvoiceNetwork`, `InvoiceAmount` or
+  `InvoiceExpiry` instead of `Refusal::Invoice`, and `DriverError::code`
+  gives the code of the same name.
+- **Breaking:** `Output` gains `coinbase`, set for an output of a coinbase
+  transaction.
+- **Breaking:** `ErrorCode`, `DriverErrorCode` and `DriverError` gain
+  `UnsupportedVersion`. A server refusing the SDK's version fails with it
+  instead of `BadRequest`, and a quote on a server of an earlier minor version
+  instead of `Refusal::ProtocolVersion`.
+- `BitcoinEsplora` reads transactions of any version.
+- `Driver::with_integrator` attributes every swap the driver creates to the
+  integrator it names, with a JWT an `Integrator` signs for each
+  `SwapClaim`, and `Driver::quote` prices on the terms `Integrator::terms`
+  gives. `driver::quote` takes those terms, `None` pricing on `/v1/info`'s.
+- `IntegratorTerms` is `Serialize` and `Deserialize`, with its amounts as
+  decimal strings.
+- `BitcoinEsplora::address_txs` and `LiquidEsplora::address_txs` read the
+  mempool apart from the chain, so an explorer that fills its first history
+  page with unconfirmed transactions, as mempool's electrs does, no longer
+  hides confirmed ones. A transaction both list is kept once, as confirmed.
+- `BitcoinEsplora` and `LiquidEsplora` run on wasm32, where every read skips
+  the browser's HTTP cache.
+- `HttpClient` fails a request that goes unanswered for 30 seconds, its body
+  included, and `with_timeout` sets another limit, as on the Esplora clients.
+- `driver::quote` gives a quote from an `InfoResponse` read before and a claim
+  fee rate, with no driver, wallet or request to the server, and
+  `driver::check_invoice` returns every check a SwapIn's invoice fails
+  against its quote as `Driver::swap_in` runs them, so an app can price an
+  amount and show what is wrong with an invoice as the user types.
+- `DriverError::code` gives a `DriverErrorCode` to handle a failure by, the
+  codes the TypeScript SDK's `DriverError` carries, and
+  `DriverError::http_status` the status the server answered with.
+- `Handle::refund` returns the refund's txid once the refund is out, even when
+  the pass's message to the server fails. The next pass sends it again.
+- `run` keeps watching an ended SwapIn while a payment to it waits in the
+  mempool: `SwapRecord::ended_at` is set only once none does, so a deposit
+  still unconfirmed when the swap ended is seen confirm.
+- A SwapIn fund paid by a coinbase transaction is `Locked` until it is 100
+  blocks deep, where it showed `Refundable` as soon as the server's key was
+  out.
+- The driver quotes on a server of its own minor version or later, instead of
+  only its own minor version.
+- `anyswap_core::protocol_compatible` accepts a version of its own minor
+  version and an earlier one from the new `MIN_SDK_VERSION` on, instead of only
+  its own minor version, and the new `server_compatible` accepts a server of
+  its own minor version or later.
+- `IntegratorPolicyResponse` is the body of `GET /v1/integrator`, an
+  integrator's policy.
+
+### Minor
+
+- `BitcoinEsplora::with_timeout` keeps a timeout's fraction of a second.
+- `anyswap-sdk` and `anyswap-core` gain an optional `tsify` feature, which
+  declares the driver's and the API's types for TypeScript. With it, the
+  driver's types serialize with camelCase keys, as TypeScript names them, and
+  still read snake_case ones. The driver's `History` and `HistoryTx` implement
+  `Serialize` and `Deserialize`.
+- `anyswap-sdk` and `anyswap-core` gain an optional `uniffi` feature, which
+  declares the driver's and the API's types for the Kotlin and Swift bindings
+  in `anyswap-ffi`.
+- `LiquidEsplora` keeps a confirmed transaction body per block, so a
+  transaction confirmed again in another block is read again.
+- The driver no longer takes an output of a coinbase transaction as a
+  SwapOut opening.
+- A pass fails when it cannot read the spend of a fund in our unconfirmed
+  refund, where it showed that fund as `Refundable`.
+
 ## [1.14.0]
 
 - `transaction::bitcoin`'s `spend_by_keypath`, `claim_by_preimage` and

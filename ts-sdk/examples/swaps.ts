@@ -16,18 +16,18 @@
 import {
   initializeWasm,
   AnySwapClient,
+  BitcoinEsplora,
+  LiquidEsplora,
   Wallet,
+  WebSocketSignals,
   SwapContext,
   Driver,
   MemoryStore,
-  Chain,
   generateMnemonic,
   amountMsatFromInvoice,
-  destAsset,
+  type Chain,
   type Destinations,
-  type SwapEndpoint,
 } from "../src";
-import { BitcoinEsplora, LiquidEsplora } from "../src/esplora";
 
 function env(name: string): string {
   const value = process.env[name];
@@ -49,9 +49,9 @@ async function main() {
   const addresses = new Map<Chain, string>();
   const swaps: Spec[] = [];
   for (const arg of process.argv.slice(2)) {
-    const [chain, value] = arg.startsWith("liquid:")
-      ? [Chain.Liquid, arg.slice("liquid:".length)]
-      : [Chain.Bitcoin, arg];
+    const [chain, value]: [Chain, string] = arg.startsWith("liquid:")
+      ? ["liquid", arg.slice("liquid:".length)]
+      : ["bitcoin", arg];
     if (isAmount(value) || isInvoice(value)) swaps.push({ chain, value });
     else addresses.set(chain, value);
   }
@@ -71,54 +71,50 @@ async function main() {
     refundAddress: (chain) => addresses.get(chain) ?? "",
   };
 
-  const serverUrl = env("ANYSWAP_SERVER_URL");
-  const info = await new AnySwapClient(serverUrl).getInfo();
+  const server = new AnySwapClient(env("ANYSWAP_SERVER_URL"));
+  const info = await server.getInfo();
   // In production, restore from a stored mnemonic instead of generating one.
   const wallet = Wallet.fromMnemonic(generateMnemonic(24), info.policy.network);
-  const client = new AnySwapClient(serverUrl, { wallet });
-  const onLiquid = swaps.some(({ chain }) => chain === Chain.Liquid);
+  const client = server.withWallet(wallet);
+  const onLiquid = swaps.some(({ chain }) => chain === "liquid");
   const liquidEsplora = onLiquid
     ? new LiquidEsplora(env("ANYSWAP_LIQUID_ESPLORA_URL"))
     : undefined;
-  // Taking the asset from the server is a regtest convenience only: a wrong
-  // asset id passes every later check, so outside regtest pin the known asset
-  // id in configuration instead of asking the counterparty.
-  const ctx = new SwapContext(
-    wallet,
-    liquidEsplora
-      ? {
-          genesisHash: await liquidEsplora.getBlockHash(0),
-          policyAsset: destAsset(info, Chain.Liquid).dest_asset_id,
-        }
-      : undefined,
-  );
+  let ctx = new SwapContext(wallet);
+  if (liquidEsplora) {
+    // Taking the asset from the server is a regtest convenience only: a wrong
+    // asset id passes every later check, so outside regtest pin the known
+    // asset id in configuration instead of asking the counterparty.
+    const asset = info.policy.chain.liquid?.asset.native?.asset_id;
+    if (!asset) throw new Error("the server offers no Liquid");
+    ctx = ctx.withLiquid(await liquidEsplora.getBlockHash(0), asset);
+  }
 
-  const driver = new Driver(ctx, client, new MemoryStore())
+  let driver = new Driver(ctx, client, new MemoryStore())
     .withChain(
-      Chain.Bitcoin,
+      "bitcoin",
       new BitcoinEsplora(env("ANYSWAP_BITCOIN_ESPLORA_URL")),
     )
     .withDestinations(destinations)
-    .withSignals(client.signals());
-  if (liquidEsplora) driver.withChain(Chain.Liquid, liquidEsplora);
+    .withSignals(new WebSocketSignals(client));
+  if (liquidEsplora) driver = driver.withChain("liquid", liquidEsplora);
 
   for (const { chain, value } of swaps) {
-    const onChain: SwapEndpoint = { chain };
     if (isAmount(value)) {
-      const quote = await driver.quote("lightning", onChain, {
+      const quote = await driver.quote(null, chain, {
         receive: BigInt(value),
       });
       const swap = await driver.swapOut(quote);
       console.log(`${swap.swapId}: pay ${await swap.claimInvoice()}`);
     } else {
       const receiveAmount = amountMsatFromInvoice(value) / 1000n;
-      const quote = await driver.quote(onChain, "lightning", {
+      const quote = await driver.quote(chain, null, {
         receive: receiveAmount,
       });
       const swap = await driver.swapIn(quote, value);
-      const { send_amount } = await swap.record();
+      const { sendAmount } = await swap.record();
       console.log(
-        `${swap.swapId}: deposit ${send_amount} sats to ${await swap.address()}`,
+        `${swap.swapId}: deposit ${sendAmount} sats to ${await swap.address()}`,
       );
     }
   }
@@ -131,7 +127,7 @@ async function main() {
       console.log(`${swap.swapId} error: ${error.message}`);
     } else {
       const record = await swap.record();
-      const server = record.server_status ?? "unreachable";
+      const server = record.serverStatus ?? "unreachable";
       console.log(
         `${swap.swapId} ${JSON.stringify(record.status)} (server: ${server})`,
       );
