@@ -565,15 +565,6 @@ pub fn tx_fee(tx: &Transaction) -> Result<u64, TxError> {
     Ok(fee)
 }
 
-/// Finds the first output paying `script_pubkey` and returns its vout.
-pub fn output_vout(tx: &Transaction, script_pubkey: &Script) -> Result<u32, TxError> {
-    tx.output
-        .iter()
-        .position(|output| output.script_pubkey == *script_pubkey)
-        .map(|vout| vout as u32)
-        .ok_or_else(|| TxError::InvalidPrevout("output matching script_pubkey not found".into()))
-}
-
 /// Extracts a preimage from `[sig, preimage, claim_script, control_block]`.
 pub fn extract_preimage(tx: &Transaction, payment_hash: &[u8; 32]) -> Option<[u8; 32]> {
     extract_preimage_at(tx, 0, payment_hash)

@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.16.0]
+
+No changes.
+
 ## [1.15.0]
 
 - **Breaking:** `CreateSwapRequest.webhook`, `SwapWebhook`, `SwapInWebhook`,

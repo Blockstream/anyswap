@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.16.0]
+
+- **Breaking:** `transaction::liquid::output_vout` is removed.
+
 ## [1.15.0]
 
 - **Breaking:** `BitcoinEsplora` no longer derefs to esplora-client's

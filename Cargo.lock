@@ -34,7 +34,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "anyswap-core"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "anyswap-ffi"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "anyswap-core",
  "anyswap-sdk",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "anyswap-sdk"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "anyhow",
  "anyswap-core",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "anyswap-wasm"
-version = "1.15.0"
+version = "1.16.0"
 dependencies = [
  "anyswap-sdk",
  "async-trait",
