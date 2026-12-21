@@ -151,6 +151,27 @@ async fn shows_dust_with_no_destination_refundable_once_fees_fall() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn run_takes_up_quiet_dust_once_fees_fall() {
+    let world = World::bitcoin();
+    let swap = world.swap_in(100_000).await;
+    world.server.time_out(swap.swap_id());
+    world.chain.pay(&swap.address().await.unwrap(), 2_000);
+    world.chain.mine(1);
+    world.chain.set_fee_rate(20.0);
+    let run = world.run();
+    world
+        .wait(world.config.refund_timeout + world.config.poll_interval)
+        .await;
+    world.chain.set_fee_rate(FEE_RATE);
+
+    world.wait(world.config.poll_interval).await;
+
+    world.stop(run).await;
+    let funds = swap.funds().await.unwrap();
+    assert_eq!(funds[0].state, FundState::Refundable);
+}
+
+#[tokio::test(start_paused = true)]
 async fn shows_funding_timeout_when_the_invoice_outlives_the_server() {
     let world = World::bitcoin();
     let started = world.now();

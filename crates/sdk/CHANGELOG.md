@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.16.1]
+
+### Minor
+
+- The driver reads each chain's tip once per round of checks, not once per
+  swap.
+- On regtest, the driver keeps the relay minimum it takes for a missing fee
+  estimate for `fee_rate_cache_ttl`, as it keeps an estimate.
+- Once a SwapOut's preimage may have left, the driver neither sends the
+  server a cancel nor ends the swap on the server's cancel, even when a read
+  misses the opening. Reported by
+  [Drax3041-tech](https://github.com/Drax3041-tech).
+- `run` reads a quiet swap from the store once, not on every pass, until the
+  driver saves it or the rate makes a `Dust` fund of it worth its refund.
+
 ## [1.16.0]
 
 - **Breaking:** `transaction::liquid::output_vout` is removed.

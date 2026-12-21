@@ -235,6 +235,25 @@ impl World {
         run.await.unwrap();
     }
 
+    /// Starts `Driver::run` on the world's driver, which keeps what it learns
+    /// between passes, unlike `sweep`. Move time for it with `wait` and end
+    /// it with `stop`.
+    pub fn run(&self) -> JoinHandle<()> {
+        tokio::spawn(self.driver.run())
+    }
+
+    /// Lets `by` pass one timer at a time, so a running loop makes every pass
+    /// it would in that time.
+    pub async fn wait(&self, by: Duration) {
+        tokio::time::sleep(by).await;
+    }
+
+    /// Ends the loop `run` started. A panic in it fails the test.
+    pub async fn stop(&self, run: JoinHandle<()>) {
+        self.driver.stop();
+        run.await.unwrap();
+    }
+
     fn driver(&self, store: &Arc<MemoryStore>) -> Driver<Wallet> {
         driver(
             &self.ctx,

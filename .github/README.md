@@ -33,6 +33,12 @@ and
 This repository is exported from Blockstream's internal repository at each
 release.
 
+## Security
+
+Report a vulnerability to `security@blockstream.com`, never in a public issue,
+as the [security policy](https://github.com/Blockstream/anyswap/security/policy)
+says.
+
 ## License
 
 MIT, see [`LICENSE`](https://github.com/Blockstream/anyswap/blob/main/LICENSE).

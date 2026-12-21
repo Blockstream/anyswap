@@ -7,7 +7,7 @@ use anyswap_core::{
     api::SwapState,
     secp,
     transaction::TxError,
-    types::{Outpoint, SwapType},
+    types::{Chain, Outpoint, SwapType},
     utils::sha256_payment_hash,
 };
 use bitcoin::secp256k1::SecretKey;
@@ -32,6 +32,10 @@ use crate::{
 /// read every fund in it. Honest use leaves far fewer under one script, so a
 /// pile of strays costs a pass no more than this and comes back a block apart.
 pub(crate) const FUNDS_PER_PASS: usize = 8;
+
+/// Each chain's tip as the first pass on it read it. A sweep shares one
+/// across its passes, so the tip is read once per chain, not once per swap.
+pub(crate) type Tips = HashMap<Chain, Height>;
 
 /// One pass's view of the world, verified; nothing in it is left to believe.
 #[derive(Clone, Debug)]
@@ -147,16 +151,25 @@ pub(crate) fn driven(record: &SwapRecord) -> Result<Terms, DriverError> {
 }
 
 /// The pass's view, with the server's error when it did not answer.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn observe(
     record: &SwapRecord,
     terms: &Terms,
     script: &SwapScript,
     chain: &Registered,
+    tips: &mut Tips,
     client: &dyn ServerClient,
     config: &Config,
     now: Timestamp,
 ) -> Result<(Observed, Option<DriverError>), DriverError> {
-    let tip = chain.client.height().await?;
+    let tip = match tips.get(&terms.chain) {
+        Some(&tip) => tip,
+        None => {
+            let tip = chain.client.height().await?;
+            tips.insert(terms.chain, tip);
+            tip
+        }
+    };
     let fee_rate = chain
         .fee_rate(config.fee_conf_target, config.fee_rate_cache_ttl, now)
         .await?;

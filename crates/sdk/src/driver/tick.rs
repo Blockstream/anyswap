@@ -13,7 +13,7 @@ use super::{
     Driver, MaybeSend, MaybeSync, Registered,
     decide::{Action, Decision, Message, Path, Spend, decide, funds},
     error::{DriverError, Refusal},
-    observe::{FUNDS_PER_PASS, Observed, driven, observe},
+    observe::{FUNDS_PER_PASS, Observed, Tips, driven, observe},
     record::{FundState, Status, SwapRecord},
     rt, wallet_error,
 };
@@ -25,9 +25,14 @@ use crate::{
 };
 
 impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
-    /// One pass that refunds to the swap's refund address or the hook's.
-    pub(crate) async fn tick(&self, record: &mut SwapRecord) -> Result<(), DriverError> {
-        self.pass(record, None).await.map(drop)
+    /// One pass that refunds to the swap's refund address or the hook's,
+    /// taking the tip from `tips` once a pass on its chain has read it.
+    pub(crate) async fn tick(
+        &self,
+        record: &mut SwapRecord,
+        tips: &mut Tips,
+    ) -> Result<(), DriverError> {
+        self.pass(record, None, tips).await.map(drop)
     }
 
     /// One pass that refunds to `destination`, returning the refund's txid.
@@ -36,7 +41,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         record: &mut SwapRecord,
         destination: &str,
     ) -> Result<Option<String>, DriverError> {
-        self.pass(record, Some(destination)).await
+        self.pass(record, Some(destination), &mut Tips::new()).await
     }
 
     /// One pass: observe, keep what the server proved, decide, apply, refund
@@ -51,6 +56,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
         &self,
         record: &mut SwapRecord,
         destination: Option<&str>,
+        tips: &mut Tips,
     ) -> Result<Option<String>, DriverError> {
         let terms = driven(record)?;
         let chain = self.chain(terms.chain)?;
@@ -60,6 +66,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
             &terms,
             &script,
             chain,
+            tips,
             &self.core.client,
             &self.config,
             self.clock.now(),

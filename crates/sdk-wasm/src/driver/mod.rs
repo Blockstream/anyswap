@@ -321,8 +321,10 @@ impl Driver {
     }
 
     /// Drives every swap in the store that is not quiet, in the background,
-    /// until `stop`. Every pass re-reads the store, so a swap created or
-    /// restored is driven from the next pass on; a second call is a no-op.
+    /// until `stop`. Every pass lists the store, so a swap created or
+    /// restored is driven from the next pass on; a second call is a no-op. A
+    /// swap found quiet is not read again until this driver saves it or the
+    /// rate makes a `Dust` fund of it worth its refund.
     /// Watch `subscribe` for what changed.
     pub fn run(&self) {
         spawn(self.inner.run());

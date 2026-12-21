@@ -24,9 +24,6 @@ pub(super) fn decide(
     chain_config: &ChainConfig,
 ) -> Decision {
     let (opening, _strays) = observed.split(record.receive_amount);
-    let Some(opening) = opening else {
-        return funding(record, observed);
-    };
     // Left once tried, answered with the server's key, or seen in a claim of
     // ours on chain, which a restored record learns only from the chain. A
     // keypath claim of ours shows the key came, even when the server withholds
@@ -34,7 +31,10 @@ pub(super) fn decide(
     let preimage_left = record.sent.preimage
         || record.dest.server_privkey.is_some()
         || record.preimage.is_some()
-        || keypath_claim(opening);
+        || opening.is_some_and(keypath_claim);
+    let Some(opening) = opening else {
+        return funding(record, observed, preimage_left);
+    };
     match &opening.spend {
         Some(spend) if observed.confs(spend.height) >= chain_config.min_confs => {
             spent(opening, spend)
@@ -48,8 +48,11 @@ pub(super) fn decide(
 /// server to cancel unless something under the script waits in the mempool,
 /// and the swap ends once the server reports it canceled and nothing waits
 /// there, since a reorg can put back an opening our preimage already bought.
-fn funding(record: &SwapRecord, observed: &Observed) -> Decision {
-    if let Some(cancel) = record.server_cancel.as_ref().filter(|_| !observed.pending) {
+/// Once our preimage may have left it does neither, since the server can then
+/// settle the invoice and the opening is only missing from this read.
+fn funding(record: &SwapRecord, observed: &Observed, preimage_left: bool) -> Decision {
+    let may_end = !observed.pending && !preimage_left;
+    if let Some(cancel) = record.server_cancel.as_ref().filter(|_| may_end) {
         return Decision {
             status: Status::Canceled {
                 opening: None,
@@ -59,7 +62,7 @@ fn funding(record: &SwapRecord, observed: &Observed) -> Decision {
         };
     }
     let expires_at = hold_invoice_deadline(record.started_at, record.source.invoice.as_deref());
-    let send_cancel = observed.now >= expires_at && !observed.pending && !record.sent.cancel;
+    let send_cancel = observed.now >= expires_at && may_end && !record.sent.cancel;
     Decision {
         status: Status::Funding {
             expires_at,

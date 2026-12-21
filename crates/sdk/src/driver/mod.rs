@@ -41,7 +41,6 @@ use tokio::sync::{
 };
 use uuid::Uuid;
 
-use self::decide::replacement_rate;
 pub use self::{
     accept::{Quote, RestoreReport, TargetAmount, check_invoice, quote},
     chain::{ChainClient, ChainError, History, HistoryTx},
@@ -58,6 +57,7 @@ pub use self::{
     rt::{MaybeSend, MaybeSync, spawn},
     server::{ServerClient, Signals},
 };
+use self::{decide::replacement_rate, observe::Tips};
 use crate::{
     context::SwapContext,
     swap_script::Side,
@@ -73,7 +73,7 @@ pub(crate) fn wallet_error(e: impl std::fmt::Display) -> DriverError {
 pub(crate) struct Registered {
     client: Arc<dyn ChainClient>,
     config: ChainConfig,
-    /// The last fee estimate and when it was read, shared by every clone.
+    /// The last fee rate and when it was read, shared by every clone.
     rate: Arc<Mutex<Option<(f64, Timestamp)>>>,
     /// The rate a failed read takes instead of failing.
     fallback_rate: Option<f64>,
@@ -81,8 +81,8 @@ pub(crate) struct Registered {
 
 impl Registered {
     /// The chain's estimate at `target` as of `now`, read again once `ttl`
-    /// has passed since the last read. A failed read is not kept, and gives
-    /// `fallback_rate` when there is one.
+    /// has passed since the last read. A failed read gives `fallback_rate`,
+    /// kept as an estimate is, and without one fails and is not kept.
     async fn fee_rate(
         &self,
         target: u32,
@@ -95,17 +95,59 @@ impl Registered {
         }
         let rate = match self.client.fee_rate(target).await {
             Ok(rate) => rate,
-            Err(e) => return self.fallback_rate.ok_or(e),
+            Err(e) => self.fallback_rate.ok_or(e)?,
         };
         *self.rate.lock().unwrap() = Some((rate, now));
         Ok(rate)
     }
 }
 
+/// The store, with the quiet swaps this process leaves out of the sweep. A
+/// save takes its swap up again, and parking happens under the swap's lock,
+/// so a parked swap is one nothing in this process changed since it was
+/// found quiet.
+struct Store {
+    inner: Arc<dyn SwapStore>,
+    parked: Mutex<HashMap<Uuid, Parked>>,
+}
+
+impl Store {
+    async fn save(&self, record: &SwapRecord) -> Result<(), StoreError> {
+        self.parked.lock().unwrap().remove(&record.swap_id);
+        self.inner.save(record).await
+    }
+
+    async fn load(&self, swap_id: &Uuid) -> Result<Option<SwapRecord>, StoreError> {
+        self.inner.load(swap_id).await
+    }
+
+    async fn list(&self) -> Result<Vec<Uuid>, StoreError> {
+        self.inner.list().await
+    }
+
+    fn parked(&self, swap_id: Uuid) -> Option<Parked> {
+        self.parked.lock().unwrap().get(&swap_id).copied()
+    }
+
+    fn park(&self, swap_id: Uuid, parked: Parked) {
+        self.parked.lock().unwrap().insert(swap_id, parked);
+    }
+}
+
+/// Why a quiet swap sits out the sweep.
+#[derive(Clone, Copy)]
+enum Parked {
+    /// Nothing a pass could move.
+    Done,
+    /// SwapIn: its largest `Dust` fund, taken up again once the rate makes it
+    /// worth its refund.
+    Dust { chain: Chain, largest: u64 },
+}
+
 pub(crate) struct Core<W: SwapWallet> {
     ctx: SwapContext<W>,
     client: Arc<dyn ServerClient>,
-    store: Arc<dyn SwapStore>,
+    store: Store,
     locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     errors: Mutex<HashMap<Uuid, DriverError>>,
     server_errors: Mutex<HashMap<Uuid, DriverError>>,
@@ -193,7 +235,10 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
             core: Arc::new(Core {
                 ctx,
                 client: Arc::new(client),
-                store: Arc::new(store),
+                store: Store {
+                    inner: Arc::new(store),
+                    parked: Mutex::default(),
+                },
                 locks: Mutex::default(),
                 errors: Mutex::default(),
                 server_errors: Mutex::default(),
@@ -518,10 +563,11 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
     }
 
     /// Drives every swap in the store that is not quiet until `stop`. Spawn
-    /// it. Every pass re-reads the store, so a swap created, restored or
+    /// it. Every pass lists the store, so a swap created, restored or
     /// cancelled is driven from the next pass on, and creating one wakes the
-    /// loop. A second call while the loop runs, or any call after `stop`,
-    /// returns at once.
+    /// loop. A swap found quiet is not read again until this driver saves it
+    /// or the rate makes a `Dust` fund of it worth its refund. A second call
+    /// while the loop runs, or any call after `stop`, returns at once.
     pub fn run(&self) -> impl Future<Output = ()> + MaybeSend + 'static {
         let driver = self.clone();
         async move {
@@ -593,31 +639,40 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
             return;
         };
         let now = self.clock.now();
-        let window = self.config.refund_timeout.as_secs();
+        let mut tips = Tips::new();
         for id in ids {
             if *self.core.state.borrow() != RunState::Running {
                 return;
+            }
+            match self.core.store.parked(id) {
+                Some(Parked::Done) => continue,
+                Some(Parked::Dust { chain, largest }) if !self.dust_pays(chain, largest).await => {
+                    continue;
+                }
+                _ => {}
             }
             let _guard = self.lock(id).await;
             let Ok(Some(mut record)) = self.core.store.load(&id).await else {
                 continue;
             };
-            if record.is_quiet(now, window, self.destinations.is_some())
-                && !self.dust_pays(&record).await
-            {
+            if let Some(parked) = self.parking(&record, now).await {
+                self.core.store.park(id, parked);
                 continue;
             }
-            if let Err(error) = self.tick(&mut record).await {
+            if let Err(error) = self.tick(&mut record, &mut tips).await {
                 self.core.errors.lock().unwrap().insert(id, error);
                 self.emit(&record);
             }
         }
     }
 
-    /// SwapIn: whether a `Dust` fund is worth its refund at the chain's
-    /// cached rate, so a tick of the quiet swap would refund it, or with no
-    /// destination show it `Refundable`.
-    async fn dust_pays(&self, record: &SwapRecord) -> bool {
+    /// Why a quiet swap can sit out the sweep, or `None` while a pass could
+    /// move it.
+    async fn parking(&self, record: &SwapRecord, now: Timestamp) -> Option<Parked> {
+        let window = self.config.refund_timeout.as_secs();
+        if !record.is_quiet(now, window, self.destinations.is_some()) {
+            return None;
+        }
         let largest = record
             .funds
             .iter()
@@ -625,8 +680,18 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Driver<W> {
             .map(|fund| fund.amount)
             .max();
         let Some((largest, chain)) = largest.zip(record.source.chain) else {
-            return false;
+            return Some(Parked::Done);
         };
+        if self.dust_pays(chain, largest).await {
+            return None;
+        }
+        Some(Parked::Dust { chain, largest })
+    }
+
+    /// SwapIn: whether a `Dust` fund of `largest` sats on `chain` is worth its
+    /// refund at the chain's cached rate, so a tick of the quiet swap would
+    /// refund it, or with no destination show it `Refundable`.
+    async fn dust_pays(&self, chain: Chain, largest: u64) -> bool {
         let Some(registered) = self.chains.get(&chain) else {
             return false;
         };
@@ -968,7 +1033,7 @@ impl<W: SwapWallet + MaybeSend + MaybeSync + 'static> Handle<W> {
         let id = self.swap_id;
         let _guard = self.driver.lock(id).await;
         let mut record = self.driver.load(id).await?;
-        self.driver.tick(&mut record).await?;
+        self.driver.tick(&mut record, &mut Tips::new()).await?;
         Ok(record.status)
     }
 
